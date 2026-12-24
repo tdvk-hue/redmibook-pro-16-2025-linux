@@ -187,6 +187,7 @@ def main():
             auto_bl = bool(cfg.get("auto_brightness", False))
             true_tone = bool(cfg.get("true_tone", False))
             eye_care = bool(cfg.get("eye_care", False))
+            manual_temp = int(cfg.get("manual_temp", 0) or 0)
 
             lux, kelvin = read_ambient(als_dev, cct_dev)
             if lux is not None:
@@ -215,6 +216,8 @@ def main():
 
             if eye_care:
                 want_temp = 4000
+            elif 3000 <= manual_temp < 6500:
+                want_temp = int(round(manual_temp / 50.0) * 50)
             elif true_tone and smooth_k is not None:
                 want_temp = int(round(ambient_k_to_screen_k(smooth_k) / 50.0) * 50)
             else:

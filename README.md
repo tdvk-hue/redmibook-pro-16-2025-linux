@@ -5,7 +5,7 @@ Complete Linux hardware support, acoustic speaker tuning, 10-bit Display P3/VRR 
 Works on **any Linux distribution** (Arch, Omarchy, Fedora, Ubuntu) — the kernel driver, PipeWire speaker DSP, ambient sensor daemon, and `redmi-ctrl` CLI are desktop-agnostic, with a native [Omarchy](https://omarchy.org/) / Quickshell top-bar Control Center included.
 
 <p align="center">
-  <img src="docs/control-center.png" alt="REDMI Book Pro 16 2025 Control Center" width="420">
+  <img src="docs/control-center.png" alt="REDMI Book Pro 16 2025 4-Tab Control Center" width="840">
 </p>
 
 ---
@@ -86,14 +86,21 @@ redmi-ctrl perf balanced                  # Balanced (0x02)
 redmi-ctrl perf turbo                     # Turbo (0x03)
 redmi-ctrl perf extreme                   # Extreme / Full Speed (0x04)
 
-# PipeWire speaker tuning (built-in speakers only; headphones/BT untouched)
+# PipeWire speaker tuning (built-in speakers only; headphones/BT untouched; ~38 ms live switching)
 redmi-ctrl audio dynamic                  # Default balanced + dynamic bass protection
 redmi-ctrl audio music                    # Pure 20-band calibration + 2-band music MBC
 redmi-ctrl audio movie                    # Warm low-end + vocal lift + Volmax punch
 redmi-ctrl audio voice                    # Flat bass, boosted speech clarity
 redmi-ctrl audio off                      # Raw speaker output (great for A/B testing)
+redmi-ctrl audio-tune 2.0 1.0 max         # Live Bass (-4..+4 dB), Clarity (-4..+4 dB), Volmax (low|normal|max)
+redmi-ctrl audio-reset                    # Reset live Bass/Clarity/Volmax trim to neutral
+redmi-ctrl volume 60                      # Set speaker volume (targets physical sink cleanly)
+redmi-ctrl mute-toggle                    # Toggle speaker mute (synced with keyboard Mute key)
+redmi-ctrl mic-toggle                     # Toggle mic mute (synced with keyboard Mic-Mute LED)
 
 # Display (Hyprland / Tianma TL160MDMP03 10-bit panel)
+redmi-ctrl brightness 75                  # Set panel brightness (4–100%)
+redmi-ctrl temp 4500                      # Manual screen color temperature (3000–6400 K, 6500 = neutral)
 redmi-ctrl display-hz 165                 # 120 or 165
 redmi-ctrl display-color edid             # edid (Accurate sRGB) | dcip3 (Vivid P3) | hdr (HDR Auto)
 redmi-ctrl display-vrr 2                  # 0 (Off) | 2 (Fullscreen) | 1 (Always)
@@ -103,8 +110,11 @@ redmi-ctrl ambient auto_brightness 1      # Automatic brightness (learns manual 
 redmi-ctrl ambient true_tone 1            # Adapts screen Kelvin to room lighting
 redmi-ctrl ambient eye_care 1             # Warm 4000 K reading filter
 
-# Hardware battery charge limit (requires redmi_charge_limit or compatible BAT0 threshold)
+# Hardware battery charge limit & quick controls
 redmi-ctrl charge-limit 70                # 60 | 70 | 80 | 90 | 100 (Off)
+redmi-ctrl top-up-once                    # Charge to 100% once, then restore limit
+redmi-ctrl touchpad 0                     # Disable / enable touchpad
+redmi-ctrl stay-awake 1                   # Keep screen & system awake
 ```
 
 ---
