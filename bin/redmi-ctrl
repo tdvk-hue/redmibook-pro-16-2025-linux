@@ -53,7 +53,7 @@ DEFAULTS = {
     "ai_mic": False,           # RNNoise neural-network mic noise cancellation
     "auto_ac_profile": True,   # Auto 165 Hz on AC <-> 120 Hz + Balanced on battery
     "display_hz": 165,
-    "display_color": "edid",   # edid | dcip3 | hdr
+    "display_color": "vivid",  # vivid (native 10-bit P3, cm=srgb) | edid (clamped sRGB)
     "display_vrr": 2,          # 0=off, 1=always, 2=fullscreen
     "auto_brightness": False,
     "true_tone": False,
@@ -392,9 +392,9 @@ def resolve_volume_sink():
 
 def write_hypr_display(cfg):
     hz = int(cfg.get("display_hz", 165))
-    color = cfg.get("display_color", "edid")
+    color = cfg.get("display_color", "vivid")
     vrr = int(cfg.get("display_vrr", 2))
-    cm = "dcip3" if color == "dcip3" else "edid"
+    cm = "edid" if color == "edid" else "srgb"
     lua = f"""-- Managed by redmi-ctrl (REDMI Book Pro 16 2025 Tianma TL160MDMP03 10-bit 165Hz)
 hl.monitor({{ output = "eDP-1", mode = "3072x1920@{hz}", position = "0x0", scale = 2, bitdepth = 10, cm = "{cm}" }})
 hl.config({{ misc = {{ vrr = {vrr} }}, render = {{ cm_auto_hdr = 0 }} }})
@@ -423,10 +423,8 @@ def apply_display(cfg, what="all", prev_color=None):
         _hypr_apply(f"hl.config({{ misc = {{ vrr = {vrr} }} }})", "misc:vrr", str(vrr))
         return
     if what == "color":
-        prev_cm = "edid" if prev_color in ("edid", "hdr") else ("dcip3" if prev_color == "dcip3" else None)
-        _hypr_apply(f"hl.config({{ render = {{ cm_auto_hdr = {auto_hdr} }} }})", "render:cm_auto_hdr", str(auto_hdr))
-        if cm != prev_cm:
-            _hypr_apply(mon_lua, "monitor", mon_kw)
+        _hypr_apply(f"hl.config({{ render = {{ cm_auto_hdr = 0 }} }})", "render:cm_auto_hdr", "0")
+        _hypr_apply(mon_lua, "monitor", mon_kw)
         return
     _hypr_apply(mon_lua, "monitor", mon_kw)
     if what == "all":
