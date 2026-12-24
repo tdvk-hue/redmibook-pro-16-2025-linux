@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "tad.redmi",
+  "name": "Redmi Control Center",
+  "version": "1.0.0",
+  "author": "tad",
+  "license": "MIT",
+  "description": "Hardware Control Center for REDMI Book Pro 16 2025: Xiaomi performance modes, Dolby Atmos speaker tuning, 10-bit P3/VRR display, True Tone & Auto-Brightness, overdrive, and charge limit.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Redmi Control Center",
+    "description": "Performance modes, Dolby audio, 10-bit display, True Tone, and battery limit",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
