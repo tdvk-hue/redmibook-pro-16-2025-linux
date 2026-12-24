@@ -1,0 +1,12 @@
+[Unit]
+Description=redmi-ai-mic: Real-time RNNoise AI Microphone Noise Cancellation for REDMI Book Pro 16 2025
+After=pipewire.service wireplumber.service
+Requires=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/pipewire -c %h/.config/redmi-control/ai-mic-pipewire.conf
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -24,6 +24,7 @@ BarWidget {
 
   readonly property string ctrlBin: Quickshell.env("HOME") + "/.local/bin/redmi-ctrl"
   readonly property string speakerSinkName: "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Speaker__sink"
+  readonly property string micSourceName: "alsa_input.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Mic1__source"
   readonly property color accent: Commons.Color.accent
   readonly property color ink: Commons.Color.popups.text
   readonly property color okColor: "#30d158"
@@ -82,10 +83,19 @@ BarWidget {
     return list
   }
 
+  readonly property var pwHardwareMic: {
+    for (var i = 0; i < pwNodes.length; i++) {
+      var n = pwNodes[i]
+      if (n && !n.isSink && !n.isStream && String(n.name || "") === root.micSourceName)
+        return n
+    }
+    return null
+  }
+
   PwNodePeakMonitor {
     id: micPeak
     node: root.pwSource
-    enabled: root.opened && !!root.pwSource && !root.liveMicMuted
+    enabled: root.opened && !!root.pwSource
   }
 
   readonly property int liveVolumePct: (pwVolumeSink && pwVolumeSink.audio)
@@ -126,10 +136,13 @@ BarWidget {
   }
 
   function toggleMicMute() {
+    var want = !root.liveMicMuted
     if (pwSource && pwSource.audio) {
-      pwSource.audio.muted = !pwSource.audio.muted
+      pwSource.audio.muted = want
+      if (pwHardwareMic && pwHardwareMic !== pwSource && pwHardwareMic.audio)
+        pwHardwareMic.audio.muted = want
     } else {
-      root.runAction(["mic-toggle"], { mic_muted: !root.liveMicMuted })
+      root.runAction(["mic-toggle"], { mic_muted: want })
     }
   }
 
@@ -230,6 +243,7 @@ BarWidget {
     gpu_mhz: null,
     gpu_max_mhz: 2250,
     ram_used_gb: null,
+    ram_free_gb: null,
     ram_total_gb: null,
     ram_pct: null,
     power_w: null,
@@ -249,6 +263,8 @@ BarWidget {
     has_driver: true,
     mic_muted: false,
     mic_pct: 100,
+    ai_mic: false,
+    auto_ac_profile: true,
     charge_limit: 70,
     top_up_once: false,
     audio_mode: "dynamic",
@@ -480,20 +496,21 @@ BarWidget {
     property string value: "--"
     property string unit: ""
     property string sub: ""
+    property string sub2: ""
     property real ratio: 0 // 0..1 micro progress bar
     property color barColor: Commons.Color.accent
     radius: Math.max(9, Style.cornerRadius + 2)
     color: Util.alpha(Commons.Color.popups.text, 0.048)
     border.width: 1
     border.color: Util.alpha(Commons.Color.popups.text, 0.07)
-    implicitHeight: tileCol.implicitHeight + Style.spaceReal(18)
+    implicitHeight: Style.spaceReal(92)
 
     Column {
       id: tileCol
       x: Style.spaceReal(11)
       y: Style.spaceReal(9)
       width: parent.width - Style.spaceReal(22)
-      spacing: Style.spaceReal(4)
+      spacing: Style.spaceReal(2)
 
       Row {
         spacing: Style.spaceReal(5)
@@ -530,23 +547,37 @@ BarWidget {
         width: parent.width
         elide: Text.ElideRight
         text: tile.sub
-        font.pixelSize: Math.max(10, Style.font.caption - 1)
-        color: Util.alpha(Commons.Color.popups.text, 0.48)
+        font.pixelSize: Math.max(10, Style.font.caption - 0.5)
+        color: Util.alpha(Commons.Color.popups.text, 0.62)
       }
 
-      // Micro live telemetry bar
-      Rectangle {
+      Label {
+        visible: tile.sub2 !== ""
         width: parent.width
-        height: Style.spaceReal(3)
-        radius: height / 2
-        color: Util.alpha(Commons.Color.popups.text, 0.08)
-        Rectangle {
-          height: parent.height
-          radius: parent.radius
-          width: parent.width * Math.max(0.05, Math.min(1, tile.ratio))
-          color: tile.barColor
-          Behavior on width { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
-        }
+        elide: Text.ElideRight
+        text: tile.sub2
+        font.pixelSize: Math.max(9.5, Style.font.caption - 1.5)
+        color: Util.alpha(Commons.Color.popups.text, 0.42)
+      }
+    }
+
+    // Micro live telemetry bar pinned cleanly to bottom of every tile
+    Rectangle {
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      anchors.leftMargin: Style.spaceReal(11)
+      anchors.rightMargin: Style.spaceReal(11)
+      anchors.bottomMargin: Style.spaceReal(8)
+      height: Style.spaceReal(3)
+      radius: height / 2
+      color: Util.alpha(Commons.Color.popups.text, 0.08)
+      Rectangle {
+        height: parent.height
+        radius: parent.radius
+        width: parent.width * Math.max(0.05, Math.min(1, tile.ratio))
+        color: tile.barColor
+        Behavior on width { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
       }
     }
   }
@@ -970,11 +1001,12 @@ BarWidget {
                 width: parent.tw
                 label: strings.t("stat.ram")
                 barColor: (root.info.ram_pct || 0) >= 85 ? root.warnColor : root.okColor
-                value: root.info.ram_pct !== null ? Commons.I18n.formatNumber(root.info.ram_pct, 0) : "--"
-                unit: "%"
-                sub: root.info.ram_used_gb !== null
-                     ? strings.t("stat.ramSub").arg(Commons.I18n.formatNumber(root.info.ram_used_gb, 1)).arg(Commons.I18n.formatNumber(root.info.ram_total_gb, 0))
+                value: root.info.ram_used_gb !== null ? Commons.I18n.formatNumber(root.info.ram_used_gb, 1) : "--"
+                unit: "GB"
+                sub: root.info.ram_free_gb !== null
+                     ? strings.t("stat.ramSub").arg(Commons.I18n.formatNumber(root.info.ram_free_gb, 1))
                      : ""
+                sub2: root.info.ram_pct !== null ? Commons.I18n.formatNumber(root.info.ram_pct, 0) + " %" : ""
                 ratio: (root.info.ram_pct || 0) / 100
               }
             }
@@ -1714,6 +1746,20 @@ BarWidget {
                     }
                   }
                 }
+
+                // AI Mic Noise Cancellation toggle (RNNoise real-time neural voice filter)
+                QuickTile {
+                  width: parent.width
+                  icon: "\u{F036C}"
+                  label: strings.t("audio.aiMic")
+                  sub: root.info.ai_mic ? strings.t("audio.aiMicOn") : strings.t("audio.aiMicSub")
+                  active: !!root.info.ai_mic
+                  activeColor: root.okColor
+                  onToggled: {
+                    var v = !root.info.ai_mic
+                    root.runAction(["ai-mic", v ? "1" : "0"], { ai_mic: v })
+                  }
+                }
               }
             }
           }
@@ -2066,7 +2112,10 @@ BarWidget {
                   barColor: (root.info.ram_pct || 0) >= 85 ? root.warnColor : root.okColor
                   value: root.info.ram_used_gb !== null ? Commons.I18n.formatNumber(root.info.ram_used_gb, 1) : "--"
                   unit: "GB"
-                  sub: root.info.ram_total_gb !== null ? "/ " + Commons.I18n.formatNumber(root.info.ram_total_gb, 0) + " GB (" + Commons.I18n.formatNumber(root.info.ram_pct || 0, 0) + " %)" : ""
+                  sub: root.info.ram_free_gb !== null
+                       ? strings.t("stat.ramSub").arg(Commons.I18n.formatNumber(root.info.ram_free_gb, 1))
+                       : ""
+                  sub2: root.info.ram_pct !== null ? Commons.I18n.formatNumber(root.info.ram_pct, 0) + " %" : ""
                   ratio: (root.info.ram_pct || 0) / 100
                 }
                 StatTile {
@@ -2198,6 +2247,20 @@ BarWidget {
                     { key: "100", label: strings.t("bat.off") }
                   ]
                   onChosen: function (k) { root.runAction(["charge-limit", k], { charge_limit: Number(k), top_up_once: false }) }
+                }
+
+                // Smart AC / Battery auto-switch (165 Hz AC <-> 120 Hz + Balanced on battery)
+                QuickTile {
+                  width: parent.width
+                  icon: "\u{F0084}"
+                  label: strings.t("amb.autoAc")
+                  sub: strings.t("amb.autoAcSub")
+                  active: !!root.info.auto_ac_profile
+                  activeColor: root.okColor
+                  onToggled: {
+                    var v = !root.info.auto_ac_profile
+                    root.runAction(["auto-ac", v ? "1" : "0"], { auto_ac_profile: v })
+                  }
                 }
               }
             }

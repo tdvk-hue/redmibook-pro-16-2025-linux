@@ -20,6 +20,27 @@ CFG_PATH = os.path.join(STATE_DIR, "config.json")
 AMB_PATH = os.path.join(STATE_DIR, "ambient.json")
 PID_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "redmi-ambient.pid")
 BL_DIR = "/sys/class/backlight/intel_backlight"
+AC_ONLINE = "/sys/class/power_supply/ADP1/online"
+CTRL_BIN = os.path.expanduser("~/.local/bin/redmi-ctrl")
+
+
+def read_ac_online():
+    try:
+        with open(AC_ONLINE) as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return None
+
+
+def save_cfg(cfg):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = CFG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp, CFG_PATH)
+    except OSError:
+        pass
 
 
 def rd_float(path):
@@ -179,6 +200,7 @@ def main():
     user_offset = 0.0
     last_temp = "unset"
     last_auto_on = False
+    last_ac = read_ac_online()
     immediate = False
 
     try:
@@ -188,6 +210,33 @@ def main():
             true_tone = bool(cfg.get("true_tone", False))
             eye_care = bool(cfg.get("eye_care", False))
             manual_temp = int(cfg.get("manual_temp", 0) or 0)
+            auto_ac = bool(cfg.get("auto_ac_profile", True))
+
+            # Smart AC / Battery auto-switch (165 Hz on AC <-> 120 Hz + Balanced on Battery)
+            cur_ac = read_ac_online()
+            if auto_ac and cur_ac is not None and last_ac is not None and cur_ac != last_ac:
+                if not cur_ac:
+                    # AC -> Battery: remember plugged-in Hz & perf, then drop to 120 Hz + Balanced
+                    cfg["ac_hz"] = int(cfg.get("display_hz", 165))
+                    try:
+                        with open("/sys/devices/platform/redmi_tm2409/perf_mode") as f:
+                            p = f.read().strip()
+                        if p in ("balanced", "turbo", "extreme"):
+                            cfg["ac_perf"] = p
+                    except OSError:
+                        pass
+                    save_cfg(cfg)
+                    subprocess.run([CTRL_BIN, "display-hz", "120"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run([CTRL_BIN, "perf", "balanced"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    # Battery -> AC: restore plugged-in Hz & perf
+                    want_hz = str(int(cfg.get("ac_hz", 165)))
+                    want_perf = str(cfg.get("ac_perf", "balanced"))
+                    subprocess.run([CTRL_BIN, "display-hz", want_hz], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if want_perf in ("balanced", "turbo", "extreme"):
+                        subprocess.run([CTRL_BIN, "perf", want_perf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if cur_ac is not None:
+                last_ac = cur_ac
 
             lux, kelvin = read_ambient(als_dev, cct_dev)
             if lux is not None:

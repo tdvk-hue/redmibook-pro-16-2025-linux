@@ -1,4 +1,4 @@
 # Allow wheel group to control REDMI Book Pro 16 2025 hardware controls without sudo
-ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="redmi_tm2409", RUN+="/bin/sh -c 'for f in perf_mode overdrive; do [ -e /sys/devices/platform/redmi_tm2409/$f ] && chgrp wheel /sys/devices/platform/redmi_tm2409/$f && chmod 0664 /sys/devices/platform/redmi_tm2409/$f; done'"
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="redmi_tm2409", TEST=="perf_mode", RUN+="/bin/sh -c 'chgrp wheel /sys/devices/platform/redmi_tm2409/perf_mode && chmod 0664 /sys/devices/platform/redmi_tm2409/perf_mode'"
 ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="BAT0", TEST=="charge_control_end_threshold", RUN+="/bin/sh -c 'chgrp wheel /sys/class/power_supply/BAT0/charge_control_end_threshold && chmod 0664 /sys/class/power_supply/BAT0/charge_control_end_threshold'"
-ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="redmi_charge_limit", RUN+="/bin/sh -c '[ -e /sys/module/redmi_charge_limit/parameters/level ] && chgrp wheel /sys/module/redmi_charge_limit/parameters/level && chmod 0664 /sys/module/redmi_charge_limit/parameters/level'"
+ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="redmi_charge_limit", TEST=="parameters/level", RUN+="/bin/sh -c 'chgrp wheel /sys/module/redmi_charge_limit/parameters/level && chmod 0664 /sys/module/redmi_charge_limit/parameters/level'"

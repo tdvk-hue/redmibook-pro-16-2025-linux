@@ -73,13 +73,15 @@ if (( DO_AUDIO )); then
     echo "    NOTE: lsp-plugins-lv2 is required (Arch: sudo pacman -S lsp-plugins-lv2; Fedora: sudo dnf install lsp-plugins-lv2; Ubuntu: sudo apt install lsp-plugins-lv2)"
   fi
   install_cli
-  install -d "$HOME/.local/share/redmi-control" "$HOME/.config/systemd/user"
+  install -d "$HOME/.local/share/redmi-control" "$HOME/.config/redmi-control" "$HOME/.config/systemd/user"
   install -m 0755 "$ROOT/audio/gen-ir.py" "$HOME/.local/share/redmi-control/gen-ir.py"
   python3 "$HOME/.local/share/redmi-control/gen-ir.py"
   install -m 0644 "$ROOT/audio/redmi-dolby.service" "$HOME/.config/systemd/user/redmi-dolby.service"
+  install -m 0644 "$ROOT/audio/ai-mic-pipewire.conf" "$HOME/.config/redmi-control/ai-mic-pipewire.conf"
+  install -m 0644 "$ROOT/audio/redmi-ai-mic.service" "$HOME/.config/systemd/user/redmi-ai-mic.service"
   systemctl --user daemon-reload
   "$HOME/.local/bin/redmi-ctrl" audio dynamic
-  echo "    PipeWire speaker tuning enabled (mode: dynamic)."
+  echo "    PipeWire speaker tuning enabled (mode: dynamic) + AI mic service ready."
 fi
 
 if (( DO_AMBIENT )); then

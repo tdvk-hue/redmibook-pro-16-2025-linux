@@ -97,6 +97,8 @@ redmi-ctrl audio-reset                    # Reset live Bass/Clarity/Volmax trim 
 redmi-ctrl volume 60                      # Set speaker volume (targets physical sink cleanly)
 redmi-ctrl mute-toggle                    # Toggle speaker mute (synced with keyboard Mute key)
 redmi-ctrl mic-toggle                     # Toggle mic mute (synced with keyboard Mic-Mute LED)
+redmi-ctrl ai-mic 1                       # Real-time RNNoise AI mic noise cancellation (requires noise-suppression-for-voice)
+redmi-ctrl auto-ac 1                      # Smart AC/Battery auto-switch (165 Hz AC <-> 120 Hz + Balanced on battery)
 
 # Display (Hyprland / Tianma TL160MDMP03 10-bit panel)
 redmi-ctrl brightness 75                  # Set panel brightness (4–100%)
