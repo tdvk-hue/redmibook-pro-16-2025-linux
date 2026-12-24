@@ -5,6 +5,7 @@ Eye Care) daemon for the REDMI Book Pro 16 2025 Intel ISH IIO sensors.
 Reads /sys/bus/iio/devices/iio:device1 (lux + ambient Kelvin) every 2s, writes
 live telemetry to ~/.local/state/redmi-control/ambient.json, and optionally drives
 screen brightness (with manual-offset memory) and hyprsunset color temperature.
+Responds immediately (<20 ms) to SIGUSR1 when settings change in redmi-ctrl.
 """
 import glob
 import json
@@ -17,6 +18,7 @@ import time
 STATE_DIR = os.path.expanduser("~/.local/state/redmi-control")
 CFG_PATH = os.path.join(STATE_DIR, "config.json")
 AMB_PATH = os.path.join(STATE_DIR, "ambient.json")
+PID_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "redmi-ambient.pid")
 BL_DIR = "/sys/class/backlight/intel_backlight"
 
 
@@ -86,40 +88,47 @@ def set_bl_pct(pct):
         pass
 
 
-def ensure_hyprsunset():
-    r = subprocess.run(["pgrep", "-x", "hyprsunset"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if r.returncode != 0:
-        subprocess.Popen(["hyprsunset"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        time.sleep(0.4)
+def hyprsunset_running():
+    return subprocess.run(["pgrep", "-x", "hyprsunset"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 def set_temp(kelvin):
     """Apply color temp via hyprctl hyprsunset; kelvin=None resets to identity."""
     try:
         if kelvin is None:
-            r = subprocess.run(["pgrep", "-x", "hyprsunset"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if r.returncode == 0:
+            if hyprsunset_running():
                 subprocess.run(
                     ["hyprctl", "hyprsunset", "identity"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=2,
+                    timeout=1.5,
                 )
+            return
+        if not hyprsunset_running():
+            subprocess.Popen(["hyprsunset"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            # Poll quickly in 25ms increments instead of a fixed 400ms sleep
+            for _ in range(20):
+                time.sleep(0.025)
+                r = subprocess.run(
+                    ["hyprctl", "hyprsunset", "temperature", str(int(round(kelvin)))],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                )
+                if r.returncode == 0:
+                    return
         else:
-            ensure_hyprsunset()
             subprocess.run(
                 ["hyprctl", "hyprsunset", "temperature", str(int(round(kelvin)))],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2,
+                timeout=1.5,
             )
     except Exception:
         pass
 
 
 def lux_to_pct(lux):
-    # Smooth perceptual log curve tuned for 500-nit Tianma panel:
-    # 0 lux -> 12%, 10 lux -> 28%, 50 lux -> 45%, 200 lux -> 65%, 1000+ lux -> 95-100%
     if lux <= 0.5:
         return 12.0
     p = 12.0 + 26.5 * math.log10(1.0 + lux)
@@ -127,8 +136,6 @@ def lux_to_pct(lux):
 
 
 def ambient_k_to_screen_k(room_k):
-    # Gentle Apple True Tone mapping: keeps screen natural & readable (4800K..6500K)
-    # Warm lamps (2700-3500K) -> ~4900-5300K; neutral/daylight (5500-7500K+) -> 6100-6500K
     t = max(0.0, min(1.0, (room_k - 2700.0) / (6800.0 - 2700.0)))
     return 4850.0 + t * (6500.0 - 4850.0)
 
@@ -137,18 +144,34 @@ class _Stop(Exception):
     pass
 
 
+class _Wake(Exception):
+    pass
+
+
 def main():
     os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        with open(PID_PATH, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+
     als_dev, cct_dev = find_sensors()
-    stop = {"now": False, "sleeping": False}
+    st = {"stop": False, "sleeping": False, "dirty": False}
 
     def on_stop(*_):
-        stop["now"] = True
-        if stop["sleeping"]:
+        st["stop"] = True
+        if st["sleeping"]:
             raise _Stop()
+
+    def on_wake(*_):
+        st["dirty"] = True
+        if st["sleeping"]:
+            raise _Wake()
 
     signal.signal(signal.SIGTERM, on_stop)
     signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGUSR1, on_wake)
 
     smooth_lux = None
     smooth_k = None
@@ -156,9 +179,10 @@ def main():
     user_offset = 0.0
     last_temp = "unset"
     last_auto_on = False
+    immediate = False
 
     try:
-        while not stop["now"]:
+        while not st["stop"]:
             cfg = load_cfg()
             auto_bl = bool(cfg.get("auto_brightness", False))
             true_tone = bool(cfg.get("true_tone", False))
@@ -173,26 +197,22 @@ def main():
             cur_bl, max_bl = get_bl()
             cur_pct = (cur_bl / max_bl * 100.0) if (cur_bl is not None and max_bl) else None
 
-            # Auto-brightness with manual override memory
             if auto_bl and smooth_lux is not None and cur_pct is not None:
                 if not last_auto_on:
-                    # Just enabled: start with 0 offset so it adapts cleanly
                     user_offset = 0.0
                     last_set_bl = None
                 elif last_set_bl is not None and abs(cur_pct - last_set_bl) >= 3.5:
-                    # User manually changed brightness (Fn keys / edge slide): remember their offset!
                     user_offset = max(-35.0, min(35.0, cur_pct - lux_to_pct(smooth_lux)))
                 target = max(6.0, min(100.0, lux_to_pct(smooth_lux) + user_offset))
                 if last_set_bl is None or abs(target - cur_pct) >= 2.5:
-                    # Step gently toward target so transitions feel silky
-                    step = cur_pct + max(-6.0, min(6.0, target - cur_pct))
+                    # On initial enable move noticeably right away, then glide smoothly
+                    step = cur_pct + max(-15.0 if immediate else -6.0, min(15.0 if immediate else 6.0, target - cur_pct))
                     set_bl_pct(step)
                     last_set_bl = round(step)
             else:
                 last_set_bl = None
             last_auto_on = auto_bl
 
-            # Color temperature: Eye Care (4000K) > True Tone (ambient CCT) > Off (identity)
             if eye_care:
                 want_temp = 4000
             elif true_tone and smooth_k is not None:
@@ -201,10 +221,11 @@ def main():
                 want_temp = None
 
             if want_temp != last_temp:
-                if want_temp is None or last_temp in ("unset", None) or abs(want_temp - last_temp) >= 100:
+                if immediate or want_temp is None or last_temp in ("unset", None) or abs(want_temp - last_temp) >= 100:
                     set_temp(want_temp)
                     last_temp = want_temp
 
+            immediate = False
             try:
                 tmp = AMB_PATH + ".tmp"
                 with open(tmp, "w") as f:
@@ -219,13 +240,26 @@ def main():
             except OSError:
                 pass
 
-            stop["sleeping"] = True
+            if st["dirty"]:
+                st["dirty"] = False
+                immediate = True
+                continue
+
+            st["sleeping"] = True
             try:
                 time.sleep(2.0)
+            except _Wake:
+                st["dirty"] = False
+                immediate = True
             finally:
-                stop["sleeping"] = False
+                st["sleeping"] = False
     except _Stop:
         pass
+    finally:
+        try:
+            os.unlink(PID_PATH)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

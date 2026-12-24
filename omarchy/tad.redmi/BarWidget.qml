@@ -73,13 +73,14 @@ Panel {
     }
   }
 
-  property var pendingArgs: null
+  property var actionQueue: []
   Process {
     id: actionProc
     onExited: {
-      if (root.pendingArgs) {
-        var next = root.pendingArgs
-        root.pendingArgs = null
+      if (root.actionQueue.length > 0) {
+        var q = root.actionQueue.slice()
+        var next = q.shift()
+        root.actionQueue = q
         actionProc.command = [root.ctrlBin].concat(next)
         actionProc.running = true
       } else {
@@ -87,7 +88,7 @@ Panel {
       }
     }
   }
-  Timer { id: refreshAfterAction; interval: 220; onTriggered: root.refresh() }
+  Timer { id: refreshAfterAction; interval: 80; onTriggered: root.refresh() }
 
   function refresh() {
     if (!statusProc.running) statusProc.running = true
@@ -101,7 +102,9 @@ Panel {
       root.info = next
     }
     if (actionProc.running) {
-      root.pendingArgs = args
+      var q = root.actionQueue.slice()
+      q.push(args)
+      root.actionQueue = q
     } else {
       actionProc.command = [root.ctrlBin].concat(args)
       actionProc.running = true
