@@ -36,12 +36,25 @@ BarWidget {
   readonly property var pwDefaultSink: Pipewire.defaultAudioSink
   readonly property var pwSource: Pipewire.defaultAudioSource
 
+  readonly property var pwAllAudioNodes: {
+    var arr = []
+    for (var i = 0; i < pwNodes.length; i++) {
+      var n = pwNodes[i]
+      if (n && !n.isStream && (n.isSink || n.isAudio)) arr.push(n)
+    }
+    if (pwDefaultSink && arr.indexOf(pwDefaultSink) < 0) arr.push(pwDefaultSink)
+    if (pwSource && arr.indexOf(pwSource) < 0) arr.push(pwSource)
+    return arr
+  }
+
+  PwObjectTracker { objects: root.pwAllAudioNodes }
+
   readonly property var pwVolumeSink: {
     if (!pwDefaultSink) return null
     if (String(pwDefaultSink.name || "") === "redmi_dolby_speaker") {
       for (var i = 0; i < pwNodes.length; i++) {
         var n = pwNodes[i]
-        if (n && n.isSink && !n.isStream && String(n.name || "") === root.speakerSinkName && n.audio)
+        if (n && n.isSink && !n.isStream && String(n.name || "") === root.speakerSinkName)
           return n
       }
     }
@@ -59,29 +72,15 @@ BarWidget {
     }
     for (var j = 0; j < pwNodes.length; j++) {
       var n = pwNodes[j]
-      if (!n || !n.isSink || n.isStream || !n.audio) continue
+      if (!n || !n.isSink || n.isStream) continue
       var nm = String(n.name || "")
       if (nm === "redmi_dolby_speaker_out" || nm === "quickshell") continue
       if (hasDolby && nm === root.speakerSinkName) continue
-      // Skip unlinked dummy HDMI outputs when more than 3 sinks exist? Keep them compactly named!
       if (nm.indexOf("HDMI") >= 0 && pwDefaultSink && String(pwDefaultSink.name || "") !== nm) continue
       list.push(n)
     }
     return list
   }
-
-  readonly property var pwTrackedObjects: {
-    var arr = []
-    if (pwDefaultSink) arr.push(pwDefaultSink)
-    if (pwVolumeSink && pwVolumeSink !== pwDefaultSink) arr.push(pwVolumeSink)
-    if (pwSource) arr.push(pwSource)
-    for (var i = 0; i < pwOutputDevices.length; i++) {
-      if (arr.indexOf(pwOutputDevices[i]) < 0) arr.push(pwOutputDevices[i])
-    }
-    return arr
-  }
-
-  PwObjectTracker { objects: root.pwTrackedObjects }
 
   PwNodePeakMonitor {
     id: micPeak
@@ -1168,58 +1167,69 @@ BarWidget {
                   }
                 }
 
-                // Microphone + 0ms Keyboard-Synced Mic-Mute LED Button + Live Peak Bar
-                Row {
+                // Microphone + 0ms Keyboard-Synced Mic-Mute LED Button + Live Peak Bar (entire row clickable!)
+                Rectangle {
                   width: parent.width
-                  spacing: Style.spaceReal(10)
-                  Rectangle {
-                    width: Style.spaceReal(30); height: width; radius: width / 2
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: root.liveMicMuted ? Util.alpha(root.hotColor, 0.22) : Util.alpha(root.okColor, micMuteM.containsMouse ? 0.28 : 0.16)
-                    border.width: root.liveMicMuted ? 1 : 0
-                    border.color: Util.alpha(root.hotColor, 0.55)
-                    Label {
-                      anchors.centerIn: parent
-                      text: root.liveMicMuted ? "\u{F036D}" : "\u{F036C}"
-                      font.pixelSize: Style.font.body
-                      color: root.liveMicMuted ? root.hotColor : root.okColor
+                  height: Style.spaceReal(38)
+                  radius: Math.max(8, Style.cornerRadius)
+                  color: micRowM.containsMouse ? Util.alpha(root.ink, 0.06) : "transparent"
+                  Behavior on color { ColorAnimation { duration: Style.duration(100); easing.type: Easing.OutCubic } }
+
+                  Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 0
+                    anchors.rightMargin: Style.spaceReal(4)
+                    spacing: Style.spaceReal(10)
+                    Rectangle {
+                      width: Style.spaceReal(30); height: width; radius: width / 2
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: root.liveMicMuted ? Util.alpha(root.hotColor, 0.22) : Util.alpha(root.okColor, micRowM.containsMouse ? 0.28 : 0.16)
+                      border.width: root.liveMicMuted ? 1 : 0
+                      border.color: Util.alpha(root.hotColor, 0.55)
+                      Label {
+                        anchors.centerIn: parent
+                        text: root.liveMicMuted ? "\u{F036D}" : "\u{F036C}"
+                        font.pixelSize: Style.font.body
+                        color: root.liveMicMuted ? root.hotColor : root.okColor
+                      }
                     }
-                    MouseArea {
-                      id: micMuteM
-                      anchors.fill: parent
-                      hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: root.toggleMicMute()
+                    Column {
+                      width: parent.width - Style.spaceReal(44)
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.spaceReal(4)
+                      Item {
+                        width: parent.width; height: ovMicLbl.implicitHeight
+                        Label { id: ovMicLbl; font.pixelSize: Style.font.caption; color: Util.alpha(root.ink, 0.7); text: strings.t("audio.mic") }
+                        Label {
+                          anchors.right: parent.right
+                          font.pixelSize: Style.font.caption
+                          font.weight: Font.DemiBold
+                          color: root.liveMicMuted ? root.hotColor : root.okColor
+                          text: root.liveMicMuted ? strings.t("audio.micMuted") : strings.t("audio.micLive")
+                        }
+                      }
+                      // Live mic peak level bar
+                      Rectangle {
+                        width: parent.width
+                        height: Style.spaceReal(5)
+                        radius: height / 2
+                        color: Util.alpha(root.ink, 0.1)
+                        Rectangle {
+                          height: parent.height
+                          radius: parent.radius
+                          width: root.liveMicMuted ? 0 : parent.width * Math.max(0.03, Math.min(1, micPeak.peak * 1.4))
+                          color: root.okColor
+                          Behavior on width { NumberAnimation { duration: Style.duration(60); easing.type: Easing.OutCubic } }
+                        }
+                      }
                     }
                   }
-                  Column {
-                    width: parent.width - Style.spaceReal(40)
-                    spacing: Style.spaceReal(4)
-                    Item {
-                      width: parent.width; height: ovMicLbl.implicitHeight
-                      Label { id: ovMicLbl; font.pixelSize: Style.font.caption; color: Util.alpha(root.ink, 0.7); text: strings.t("audio.mic") }
-                      Label {
-                        anchors.right: parent.right
-                        font.pixelSize: Style.font.caption
-                        font.weight: Font.DemiBold
-                        color: root.liveMicMuted ? root.hotColor : root.okColor
-                        text: root.liveMicMuted ? strings.t("audio.micMuted") : strings.t("audio.micLive")
-                      }
-                    }
-                    // Live mic peak level bar
-                    Rectangle {
-                      width: parent.width
-                      height: Style.spaceReal(5)
-                      radius: height / 2
-                      color: Util.alpha(root.ink, 0.1)
-                      Rectangle {
-                        height: parent.height
-                        radius: parent.radius
-                        width: root.liveMicMuted ? 0 : parent.width * Math.max(0.03, Math.min(1, micPeak.peak * 1.4))
-                        color: root.okColor
-                        Behavior on width { NumberAnimation { duration: Style.duration(60); easing.type: Easing.OutCubic } }
-                      }
-                    }
+                  MouseArea {
+                    id: micRowM
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.toggleMicMute()
                   }
                 }
               }
