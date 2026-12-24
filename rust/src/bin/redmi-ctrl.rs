@@ -390,26 +390,37 @@ fn resolve_volume_sink() -> String {
     }
 }
 
-fn write_hypr_display(cfg: &Config) -> (i64, &'static str, i64) {
+fn format_scale(s: f64) -> String {
+    let clamped = if s.is_finite() { s.clamp(1.0, 3.0) } else { 2.0 };
+    let rounded = (clamped * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 0.001 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        format!("{rounded:.2}").trim_end_matches('0').to_string()
+    }
+}
+
+fn write_hypr_display(cfg: &Config) -> (i64, String, &'static str, i64) {
     let hz = if cfg.display_hz == 120 { 120 } else { 165 };
+    let scale = format_scale(cfg.display_scale);
     let cm = if cfg.display_color == "edid" { "edid" } else { "srgb" };
     let vrr = cfg.display_vrr.clamp(0, 2);
     let lua = format!(
         "-- Managed by redmi-ctrl (REDMI Book Pro 16 2025 Tianma TL160MDMP03 10-bit 165Hz)\n\
-         hl.monitor({{ output = \"eDP-1\", mode = \"3072x1920@{hz}\", position = \"0x0\", scale = 2, bitdepth = 10, cm = \"{cm}\" }})\n\
+         hl.monitor({{ output = \"eDP-1\", mode = \"3072x1920@{hz}\", position = \"0x0\", scale = {scale}, bitdepth = 10, cm = \"{cm}\" }})\n\
          hl.config({{ misc = {{ vrr = {vrr} }}, render = {{ cm_auto_hdr = 0 }} }})\n"
     );
     let path = sys::home_dir().join(".config/hypr/redmi-display.lua");
     let _ = sys::wr_atomic_str(path, &lua);
-    (hz, cm, vrr)
+    (hz, scale, cm, vrr)
 }
 
 fn apply_display(cfg: &Config, what: &str) {
-    let (hz, cm, vrr) = write_hypr_display(cfg);
+    let (hz, scale, cm, vrr) = write_hypr_display(cfg);
     let mon_lua = format!(
-        "hl.monitor({{ output = \"eDP-1\", mode = \"3072x1920@{hz}\", position = \"0x0\", scale = 2, bitdepth = 10, cm = \"{cm}\" }})"
+        "hl.monitor({{ output = \"eDP-1\", mode = \"3072x1920@{hz}\", position = \"0x0\", scale = {scale}, bitdepth = 10, cm = \"{cm}\" }})"
     );
-    let mon_kw = format!("eDP-1,3072x1920@{hz},0x0,2,bitdepth,10,cm,{cm}");
+    let mon_kw = format!("eDP-1,3072x1920@{hz},0x0,{scale},bitdepth,10,cm,{cm}");
     match what {
         "vrr" => {
             sys::hypr_apply(
@@ -753,6 +764,16 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             cfg.display_hz = hz;
             cfg.save().map_err(|e| format!("save config failed: {e}"))?;
             apply_display(&cfg, "hz");
+        }
+        ("display-scale", 2) => {
+            let s = parse_finite_f64(&args[1], "display-scale")?;
+            if !(1.0..=3.0).contains(&s) {
+                return Err(format!("scale out of range: {s} (expected 1.0..3.0)"));
+            }
+            let mut cfg = Config::load();
+            cfg.display_scale = (s * 100.0).round() / 100.0;
+            cfg.save().map_err(|e| format!("save config failed: {e}"))?;
+            apply_display(&cfg, "scale");
         }
         ("display-color", 2) => {
             let color = match args[1].as_str() {

@@ -15,6 +15,7 @@ pub struct Config {
     pub ac_hz: i64,
     pub ac_perf: String,
     pub display_hz: i64,
+    pub display_scale: f64,
     pub display_color: String,
     pub display_vrr: i64,
     pub auto_brightness: bool,
@@ -35,6 +36,7 @@ impl Default for Config {
             ac_hz: 165,
             ac_perf: "balanced".into(),
             display_hz: 165,
+            display_scale: 2.0,
             display_color: "vivid".into(),
             display_vrr: 0,
             auto_brightness: false,
@@ -95,6 +97,11 @@ impl Config {
                 c.display_hz = v;
             }
         }
+        if let Some(v) = j.get("display_scale").and_then(|v| v.as_f64()) {
+            if v.is_finite() && (1.0..=3.0).contains(&v) {
+                c.display_scale = (v * 100.0).round() / 100.0;
+            }
+        }
         if let Some(v) = j.get("display_color").and_then(|v| v.as_str()) {
             c.display_color = match v {
                 "edid" => "edid".into(),
@@ -133,6 +140,7 @@ impl Config {
             .i64("ac_hz", self.ac_hz)
             .str("ac_perf", &self.ac_perf)
             .i64("display_hz", self.display_hz)
+            .f64("display_scale", self.display_scale)
             .str("display_color", &self.display_color)
             .i64("display_vrr", self.display_vrr)
             .bool("auto_brightness", self.auto_brightness)
