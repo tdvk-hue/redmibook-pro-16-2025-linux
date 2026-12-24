@@ -1889,12 +1889,11 @@ BarWidget {
                   Label { font.pixelSize: Style.font.caption; color: Util.alpha(root.ink, 0.65); text: strings.t("disp.color") }
                   SegmentedControl {
                     width: parent.width
-                    currentKey: root.info.display_color
-                    activeTint: root.info.display_color !== "edid" ? Util.alpha(root.accent, 0.22) : Util.alpha(root.ink, 0.14)
+                    currentKey: root.info.display_color === "dcip3" ? "dcip3" : "edid"
+                    activeTint: root.info.display_color === "dcip3" ? Util.alpha(root.accent, 0.22) : Util.alpha(root.ink, 0.14)
                     items: [
                       { key: "edid",  label: strings.t("disp.edid") },
-                      { key: "dcip3", label: strings.t("disp.dcip3") },
-                      { key: "hdr",   label: strings.t("disp.hdr") }
+                      { key: "dcip3", label: strings.t("disp.dcip3") }
                     ]
                     onChosen: function (k) { root.runAction(["display-color", k], { display_color: k }) }
                   }

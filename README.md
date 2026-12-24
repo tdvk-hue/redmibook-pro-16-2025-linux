@@ -104,7 +104,7 @@ redmi-ctrl auto-ac 1                      # Smart AC/Battery auto-switch (165 Hz
 redmi-ctrl brightness 75                  # Set panel brightness (4–100%)
 redmi-ctrl temp 4500                      # Manual screen color temperature (3000–6400 K, 6500 = neutral)
 redmi-ctrl display-hz 165                 # 120 or 165
-redmi-ctrl display-color edid             # edid (Accurate sRGB) | dcip3 (Vivid P3) | hdr (HDR Auto)
+redmi-ctrl display-color edid             # edid (Accurate 10-bit sRGB) | dcip3 (Vivid 10-bit P3)
 redmi-ctrl display-vrr 2                  # 0 (Off) | 2 (Fullscreen) | 1 (Always)
 
 # Ambient sensor (Intel ISH iio:device1)

@@ -395,15 +395,14 @@ def write_hypr_display(cfg):
     color = cfg.get("display_color", "edid")
     vrr = int(cfg.get("display_vrr", 2))
     cm = "dcip3" if color == "dcip3" else "edid"
-    auto_hdr = 1 if color == "hdr" else 0
     lua = f"""-- Managed by redmi-ctrl (REDMI Book Pro 16 2025 Tianma TL160MDMP03 10-bit 165Hz)
 hl.monitor({{ output = "eDP-1", mode = "3072x1920@{hz}", position = "0x0", scale = 2, bitdepth = 10, cm = "{cm}" }})
-hl.config({{ misc = {{ vrr = {vrr} }}, render = {{ cm_auto_hdr = {auto_hdr} }} }})
+hl.config({{ misc = {{ vrr = {vrr} }}, render = {{ cm_auto_hdr = 0 }} }})
 """
     os.makedirs(os.path.dirname(HYPR_DISP), exist_ok=True)
     with open(HYPR_DISP, "w") as f:
         f.write(lua)
-    return hz, cm, vrr, auto_hdr
+    return hz, cm, vrr, 0
 
 
 def _hypr_apply(lua_expr, kw_name, kw_val):
