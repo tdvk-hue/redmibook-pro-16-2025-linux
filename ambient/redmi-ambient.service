@@ -1,12 +1,13 @@
 [Unit]
-Description=redmi-ambient: Live ambient light, Auto-Brightness, True Tone, and Eye Care for REDMI Book Pro 16 2025
+Description=redmi-ambient: Live ambient light, Auto-Brightness, True Tone, Eye Care & Smart AC/Battery for REDMI Book Pro 16 2025
+PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
 ExecStart=%h/.local/bin/redmi-ambient
 Restart=on-failure
-RestartSec=5
+RestartSec=3
 Nice=10
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

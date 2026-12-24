@@ -268,8 +268,8 @@ BarWidget {
     speaker_muted: false,
     display_hz: 165,
     bit10: true,
-    display_color: "edid",
-    display_vrr: 2,
+    display_color: "vivid",
+    display_vrr: 0,
     brightness_pct: 50,
     brightness_nits: 250,
     auto_brightness: false,
@@ -283,11 +283,12 @@ BarWidget {
   })
 
   // 20-band TM2409 acoustic EQ response (47 Hz .. 20 kHz, band 6 = 844 Hz crossover)
+  // Matches rust/src/fir.rs MAIN_DB / MOVIE_DELTA / VOICE_DB curves directly.
   readonly property var eqCurves: ({
-    dynamic: [5.0, 8.2, 8.2, 6.2, 1.0, -1.2, -0.2, 0.0, 3.0, 3.2, 2.2, 0.2, 0.1, 3.2, 3.2, 4.5, 6.2, 9.2, 8.0, 5.5],
-    music:   [5.0, 8.2, 8.2, 6.2, 1.0, -1.2, -0.2, 0.0, 3.0, 3.2, 2.2, 0.2, 0.1, 3.2, 3.2, 4.5, 6.2, 9.2, 8.0, 5.5],
-    movie:   [6.2, 9.4, 9.4, 7.2, 1.6, -0.6, 0.6, 1.2, 4.2, 4.7, 3.7, 1.6, 1.0, 3.8, 3.6, 4.9, 6.5, 9.4, 8.1, 5.5],
-    voice:   [2.0, 4.0, 5.0, 4.2, 0.8, 0.0, 1.5, 2.5, 5.2, 5.8, 4.8, 2.8, 2.0, 4.2, 4.0, 4.8, 5.8, 7.5, 6.5, 4.5],
+    dynamic: [5.0, 8.0, 8.0, 6.0, 1.0, -1.0, 0.0, 0.0, 3.0, 3.0, 2.0, 0.0, 0.0, 3.0, 3.0, 4.0, 6.0, 9.0, 8.0, 6.0],
+    music:   [5.0, 8.0, 8.0, 6.0, 1.0, -1.0, 0.0, 0.0, 3.0, 3.0, 2.0, 0.0, 0.0, 3.0, 3.0, 4.0, 6.0, 9.0, 8.0, 6.0],
+    movie:   [5.5, 9.0, 8.5, 6.0, 1.0, -1.0, 0.0, 0.5, 4.0, 4.0, 3.0, 0.5, 0.0, 3.5, 3.5, 4.5, 6.0, 9.0, 8.0, 6.0],
+    voice:   [0.0, 0.0, 0.0, 0.0, 6.0,  1.0, 0.0, 0.0, 3.0, 3.0, 2.0, 0.0, 0.0, 3.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0],
     off:     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   })
 
@@ -313,6 +314,10 @@ BarWidget {
   function close() { opened = false }
   function open() { opened = true }
   function toggle() { opened = !opened }
+  function switchPanel(direction) {
+    if (bar && typeof bar.switchPanelFrom === "function") return bar.switchPanelFrom(root, direction)
+    return false
+  }
 
   IpcHandler {
     target: "tadredmi"
@@ -321,35 +326,38 @@ BarWidget {
     function close() { root.close() }
   }
 
-  IpcHandler {
-    target: "tadredmitest"
-    function setView(v: string): string {
-      if (v === "overview" || v === "audio" || v === "display" || v === "hardware") {
-        root.view = v
-        return root.view
-      }
-      return "invalid"
-    }
-  }
+  property int actionGen: 0
 
   Process {
     id: statusProc
+    property int pollGen: 0
     command: [root.ctrlBin, "status"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // Ignore stale polls launched before a newer action or while an action/cooldown is active
+        if (statusProc.pollGen !== root.actionGen || actionProc.running || root.actionQueue.length > 0 || refreshAfterAction.running) {
+          if (!actionProc.running && root.actionQueue.length === 0 && !refreshAfterAction.running) {
+            refreshAfterAction.restart()
+          }
+          return
+        }
         try {
           var parsed = JSON.parse(String(text || "").trim())
           if (parsed && typeof parsed === "object") {
-            if (parsed.audio_mode && parsed.audio_mode !== "off")
-              root.lastAudioMode = parsed.audio_mode
-            root.info = parsed
-            if (parsed.cpu_temp !== null && parsed.cpu_temp !== undefined) {
+            // Merge into existing info so `--fast` polls never erase full-status fields
+            var merged = {}
+            for (var k in root.info) merged[k] = root.info[k]
+            for (var pk in parsed) merged[pk] = parsed[pk]
+            if (merged.audio_mode && merged.audio_mode !== "off")
+              root.lastAudioMode = merged.audio_mode
+            root.info = merged
+            if (merged.cpu_temp !== null && merged.cpu_temp !== undefined) {
               var th = root.tempHistory.slice(-35)
-              th.push(Number(parsed.cpu_temp))
+              th.push(Number(merged.cpu_temp))
               root.tempHistory = th
             }
-            var pw = parsed.psys_w !== null && parsed.psys_w !== undefined ? parsed.psys_w : parsed.power_w
+            var pw = merged.psys_w !== null && merged.psys_w !== undefined ? merged.psys_w : merged.power_w
             if (pw !== null && pw !== undefined) {
               var ph = root.powerHistory.slice(-35)
               ph.push(Number(pw))
@@ -378,12 +386,15 @@ BarWidget {
 
   function refresh(fast) {
     if (!statusProc.running) {
+      statusProc.pollGen = root.actionGen
       statusProc.command = fast ? [root.ctrlBin, "status", "--fast"] : [root.ctrlBin, "status"]
       statusProc.running = true
     }
   }
 
   function runAction(args, patch) {
+    root.actionGen += 1
+    refreshAfterAction.stop()
     if (patch) {
       var next = {}
       for (var k in root.info) next[k] = root.info[k]
@@ -392,7 +403,11 @@ BarWidget {
       root.info = next
     }
     if (actionProc.running) {
-      var q = root.actionQueue.filter(function (item) { return item[0] !== args[0] })
+      var dedupKey = function (item) {
+        return item[0] === "ambient" && item.length > 1 ? (item[0] + ":" + item[1]) : item[0]
+      }
+      var targetKey = dedupKey(args)
+      var q = root.actionQueue.filter(function (item) { return dedupKey(item) !== targetKey })
       q.push(args)
       root.actionQueue = q
     } else {
@@ -1038,10 +1053,12 @@ BarWidget {
                     Rectangle {
                       required property var modelData
                       readonly property bool active: root.info.perf_ui === modelData.key
+                      readonly property bool unavailable: !root.info.has_driver || (modelData.key === "extreme" && !root.info.high_ac)
                       width: parent.pw
                       height: Style.spaceReal(52)
                       radius: Math.max(8, Style.cornerRadius + 1)
-                      color: active ? Util.alpha(modelData.col, 0.18) : Util.alpha(root.ink, pmMouse.containsMouse ? 0.08 : 0.04)
+                      opacity: unavailable ? 0.45 : 1.0
+                      color: active ? Util.alpha(modelData.col, 0.18) : Util.alpha(root.ink, (!unavailable && pmMouse.containsMouse) ? 0.08 : 0.04)
                       border.width: 1
                       border.color: active ? Util.alpha(modelData.col, 0.55) : Util.alpha(root.ink, 0.06)
                       Behavior on color { ColorAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
@@ -1081,9 +1098,12 @@ BarWidget {
                       MouseArea {
                         id: pmMouse
                         anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.runAction(["perf", modelData.key], { perf: modelData.key, perf_ui: modelData.key })
+                        hoverEnabled: !parent.unavailable
+                        cursorShape: parent.unavailable ? Qt.ArrowCursor : Qt.PointingHandCursor
+                        onClicked: {
+                          if (!parent.unavailable)
+                            root.runAction(["perf", modelData.key], { perf: modelData.key, perf_ui: modelData.key })
+                        }
                       }
                     }
                   }
@@ -1551,6 +1571,7 @@ BarWidget {
               width: parent.width
               height: tuneCol.implicitHeight + Style.spaceReal(20)
               opacity: root.info.audio_mode === "off" ? 0.45 : 1.0
+              enabled: root.info.audio_mode !== "off"
               Column {
                 id: tuneCol
                 x: Style.spaceReal(12); y: Style.spaceReal(10)
@@ -2209,7 +2230,7 @@ BarWidget {
                       anchors.right: parent.right
                       font.pixelSize: Math.max(10, Style.font.caption - 0.5)
                       color: Util.alpha(root.ink, 0.55)
-                      text: root.info.bat_full_wh !== null
+                      text: (root.info.bat_full_wh !== null && root.info.bat_design_wh !== null)
                             ? strings.t("bat.spec")
                                 .arg(Commons.I18n.formatNumber(root.info.bat_full_wh, 1))
                                 .arg(Commons.I18n.formatNumber(root.info.bat_design_wh, 1))
@@ -2270,7 +2291,7 @@ BarWidget {
                   { ok: root.info.bit10,       label: strings.t("pill.bit10") },
                   { ok: root.info.display_vrr > 0, label: strings.t("pill.vrr") },
                   { ok: root.info.has_ambient, label: strings.t("pill.ish") },
-                  { ok: true,                  label: strings.t("pill.sleep") }
+                  { ok: root.info.has_driver,  label: strings.t("pill.sleep") }
                 ]
                 Rectangle {
                   required property var modelData

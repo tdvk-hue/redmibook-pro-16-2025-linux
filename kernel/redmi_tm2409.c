@@ -8,9 +8,11 @@
  *   - CMD 0x08: Performance modes (quiet=0x01, balanced=0x02, turbo=0x03,
  *               extreme=0x04 [high-power AC], smart=0x05, auto 0x09/0x0A)
  *               + Linux platform_profile integration (suspend-safe)
- *   - CMD 0x10 sub 0x03: High-wattage AC check (gates Extreme mode)
- *   - CMD 0x0A sub 0x05: Hardware mic-mute LED (audio-micmute trigger)
+ *   - CMD 0x10 sub 0x03: High-wattage AC check (gates Extreme mode, fail-closed)
+ *   - CMD 0x0A sub 0x05: Hardware mic-mute LED (driven by redmi-keysd; no ALSA trigger)
  *   - CMD 0x0A sub 0x06: WildEngine panel overdrive (probed at init)
+ *
+ * Requires Linux >= 6.14 for class-based platform_profile_register().
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
@@ -120,15 +122,19 @@ static int tm2409_pp_probe(void *drvdata, unsigned long *choices)
 	return 0;
 }
 
+static DEFINE_MUTEX(perf_lock);
 static bool low_power_req;
 
 static int tm2409_pp_get(struct device *dev, enum platform_profile_option *profile)
 {
 	u8 raw = 0;
-	int ret = perf_get_raw(&raw);
+	int ret;
 
+	mutex_lock(&perf_lock);
+	ret = perf_get_raw(&raw);
 	if (ret) {
 		*profile = low_power_req ? PLATFORM_PROFILE_LOW_POWER : PLATFORM_PROFILE_BALANCED;
+		mutex_unlock(&perf_lock);
 		return 0;
 	}
 
@@ -155,6 +161,7 @@ static int tm2409_pp_get(struct device *dev, enum platform_profile_option *profi
 		*profile = low_power_req ? PLATFORM_PROFILE_LOW_POWER : PLATFORM_PROFILE_BALANCED;
 		break;
 	}
+	mutex_unlock(&perf_lock);
 	return 0;
 }
 
@@ -162,30 +169,34 @@ static int tm2409_pp_set(struct device *dev, enum platform_profile_option profil
 {
 	bool high_ac = false;
 	u8 target;
+	int ret;
 
 	switch (profile) {
 	case PLATFORM_PROFILE_LOW_POWER:
-		low_power_req = true;
 		target = MODE_QUIET;
 		break;
 	case PLATFORM_PROFILE_BALANCED:
-		low_power_req = false;
 		target = MODE_BALANCED;
 		break;
 	case PLATFORM_PROFILE_BALANCED_PERFORMANCE:
-		low_power_req = false;
 		target = MODE_TURBO;
 		break;
 	case PLATFORM_PROFILE_PERFORMANCE:
-		low_power_req = false;
-		high_power_ac_get(&high_ac);
-		target = high_ac ? MODE_EXTREME : MODE_TURBO;
+		if (high_power_ac_get(&high_ac) == 0 && high_ac)
+			target = MODE_EXTREME;
+		else
+			target = MODE_TURBO;
 		break;
 	default:
 		return -EOPNOTSUPP;
 	}
 
-	return perf_set_raw(target);
+	mutex_lock(&perf_lock);
+	ret = perf_set_raw(target);
+	if (!ret)
+		low_power_req = (profile == PLATFORM_PROFILE_LOW_POWER);
+	mutex_unlock(&perf_lock);
+	return ret;
 }
 
 static const struct platform_profile_ops tm2409_pp_ops = {
@@ -264,17 +275,24 @@ static ssize_t perf_mode_store(struct device *dev, struct device_attribute *attr
 	else if (sysfs_streq(buf, "smart"))
 		target = MODE_SMART;
 	else if (sysfs_streq(buf, "extreme")) {
-		if (!high_power_ac_get(&high_ac) && !high_ac)
+		ret = high_power_ac_get(&high_ac);
+		if (ret)
+			return ret;
+		if (!high_ac)
 			return -EPERM;
 		target = MODE_EXTREME;
 	} else {
 		return -EINVAL;
 	}
 
-	low_power_req = (target == MODE_QUIET);
+	mutex_lock(&perf_lock);
 	ret = perf_set_raw(target);
+	if (!ret)
+		low_power_req = (target == MODE_QUIET);
+	mutex_unlock(&perf_lock);
 	if (ret)
 		return ret;
+	/* Notify outside perf_lock to preserve lock order (profile_lock -> perf_lock). */
 	if (pp_dev)
 		platform_profile_notify(pp_dev);
 	return count;
@@ -382,15 +400,23 @@ static int __init redmi_tm2409_init(void)
 	if (IS_ERR(pdev))
 		return PTR_ERR(pdev);
 
+	/* Register platform_profile via a local pointer BEFORE creating sysfs so
+	 * perf_mode_store() can never observe an ERR_PTR in pp_dev. */
+	{
+		struct device *reg = platform_profile_register(&pdev->dev, "redmi-tm2409",
+							       NULL, &tm2409_pp_ops);
+		if (IS_ERR(reg)) {
+			pr_warn("platform_profile_register failed: %ld\n", PTR_ERR(reg));
+			pp_dev = NULL;
+		} else {
+			pp_dev = reg;
+		}
+	}
+
 	ret = sysfs_create_group(&pdev->dev.kobj, &tm2409_attr_group);
 	if (ret)
-		goto err_pdev;
-
-	pp_dev = platform_profile_register(&pdev->dev, "redmi-tm2409", NULL, &tm2409_pp_ops);
-	if (IS_ERR(pp_dev)) {
-		pr_warn("platform_profile_register failed: %ld\n", PTR_ERR(pp_dev));
-		pp_dev = NULL;
-	}
+		goto err_pp;
+	kobject_uevent(&pdev->dev.kobj, KOBJ_CHANGE);
 
 	if (has_micmute) {
 		ret = led_classdev_register(&pdev->dev, &micmute_led);
@@ -403,18 +429,27 @@ static int __init redmi_tm2409_init(void)
 	pr_info("loaded (overdrive=%d micmute_led=%d)\n", has_overdrive, has_micmute);
 	return 0;
 
-err_pdev:
+err_pp:
+	if (pp_dev) {
+		platform_profile_remove(pp_dev);
+		pp_dev = NULL;
+	}
 	platform_device_unregister(pdev);
 	return ret;
 }
 
 static void __exit redmi_tm2409_exit(void)
 {
+	/* Remove sysfs first so active perf_mode_store() calls drain completely,
+	 * then call platform_profile_remove() WITHOUT holding perf_lock (avoids
+	 * AB-BA lock inversion with platform_profile's internal profile_lock). */
+	sysfs_remove_group(&pdev->dev.kobj, &tm2409_attr_group);
+	if (pp_dev) {
+		platform_profile_remove(pp_dev);
+		pp_dev = NULL;
+	}
 	if (has_micmute)
 		led_classdev_unregister(&micmute_led);
-	if (pp_dev)
-		platform_profile_remove(pp_dev);
-	sysfs_remove_group(&pdev->dev.kobj, &tm2409_attr_group);
 	platform_device_unregister(pdev);
 }
 
