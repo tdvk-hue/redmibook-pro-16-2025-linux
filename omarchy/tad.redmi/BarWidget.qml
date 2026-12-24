@@ -95,7 +95,7 @@ BarWidget {
   PwNodePeakMonitor {
     id: micPeak
     node: root.pwSource
-    enabled: root.opened && !!root.pwSource
+    enabled: root.opened && root.view === "overview" && !!root.pwSource
   }
 
   readonly property int liveVolumePct: (pwVolumeSink && pwVolumeSink.audio)
@@ -210,19 +210,11 @@ BarWidget {
     path: Quickshell.env("HOME") + "/.local/state/redmi-control/config.json"
     watchChanges: true
     printErrors: false
-    onFileChanged: if (root.opened) root.refresh()
-  }
-
-  FileView {
-    id: ambWatch
-    path: Quickshell.env("HOME") + "/.local/state/redmi-control/ambient.json"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: if (root.opened) root.refresh()
+    onFileChanged: if (root.opened) root.refresh(true)
   }
 
   Timer {
-    interval: 250
+    interval: 350
     running: root.opened
     repeat: true
     onTriggered: curBlFile.reload()
@@ -384,8 +376,11 @@ BarWidget {
   }
   Timer { id: refreshAfterAction; interval: 80; onTriggered: root.refresh() }
 
-  function refresh() {
-    if (!statusProc.running) statusProc.running = true
+  function refresh(fast) {
+    if (!statusProc.running) {
+      statusProc.command = fast ? [root.ctrlBin, "status", "--fast"] : [root.ctrlBin, "status"]
+      statusProc.running = true
+    }
   }
 
   function runAction(args, patch) {
@@ -421,10 +416,10 @@ BarWidget {
   }
 
   Timer {
-    interval: 1000
+    interval: 1500
     running: root.opened
     repeat: true
-    onTriggered: root.refresh()
+    onTriggered: root.refresh(true)
   }
 
   function perfLabel(p) {

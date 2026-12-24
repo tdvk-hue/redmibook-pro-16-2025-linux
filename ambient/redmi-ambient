@@ -200,8 +200,33 @@ def main():
     user_offset = 0.0
     last_temp = "unset"
     last_auto_on = False
-    last_ac = read_ac_online()
+    last_ac = None
+    last_auto_ac = False
     immediate = False
+
+    def apply_ac_profile(on_ac, cfg, is_transition):
+        if not on_ac:
+            if is_transition:
+                cfg["ac_hz"] = int(cfg.get("display_hz", 165))
+                try:
+                    with open("/sys/devices/platform/redmi_tm2409/perf_mode") as f:
+                        p = f.read().strip()
+                    if p in ("balanced", "turbo", "extreme"):
+                        cfg["ac_perf"] = p
+                except OSError:
+                    pass
+                save_cfg(cfg)
+            if int(cfg.get("display_hz", 165)) != 120:
+                subprocess.run([CTRL_BIN, "display-hz", "120"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["powerprofilesctl", "set", "power-saver"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            want_hz = int(cfg.get("ac_hz", 165))
+            want_perf = str(cfg.get("ac_perf", "balanced"))
+            if int(cfg.get("display_hz", 165)) != want_hz:
+                subprocess.run([CTRL_BIN, "display-hz", str(want_hz)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["powerprofilesctl", "set", "balanced"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if is_transition and want_perf in ("turbo", "extreme"):
+                subprocess.run([CTRL_BIN, "perf", want_perf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     try:
         while not st["stop"]:
@@ -212,31 +237,16 @@ def main():
             manual_temp = int(cfg.get("manual_temp", 0) or 0)
             auto_ac = bool(cfg.get("auto_ac_profile", True))
 
-            # Smart AC / Battery auto-switch (165 Hz on AC <-> 120 Hz + Balanced on Battery)
+            # Smart AC / Battery auto-switch (165 Hz + Balanced on AC <-> 120 Hz + Power-Saver on Battery)
             cur_ac = read_ac_online()
-            if auto_ac and cur_ac is not None and last_ac is not None and cur_ac != last_ac:
-                if not cur_ac:
-                    # AC -> Battery: remember plugged-in Hz & perf, then drop to 120 Hz + Balanced
-                    cfg["ac_hz"] = int(cfg.get("display_hz", 165))
-                    try:
-                        with open("/sys/devices/platform/redmi_tm2409/perf_mode") as f:
-                            p = f.read().strip()
-                        if p in ("balanced", "turbo", "extreme"):
-                            cfg["ac_perf"] = p
-                    except OSError:
-                        pass
-                    save_cfg(cfg)
-                    subprocess.run([CTRL_BIN, "display-hz", "120"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run([CTRL_BIN, "perf", "balanced"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    # Battery -> AC: restore plugged-in Hz & perf
-                    want_hz = str(int(cfg.get("ac_hz", 165)))
-                    want_perf = str(cfg.get("ac_perf", "balanced"))
-                    subprocess.run([CTRL_BIN, "display-hz", want_hz], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    if want_perf in ("balanced", "turbo", "extreme"):
-                        subprocess.run([CTRL_BIN, "perf", want_perf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if auto_ac and cur_ac is not None:
+                if last_ac is not None and cur_ac != last_ac:
+                    apply_ac_profile(cur_ac, cfg, is_transition=True)
+                elif not last_auto_ac:
+                    apply_ac_profile(cur_ac, cfg, is_transition=False)
             if cur_ac is not None:
                 last_ac = cur_ac
+            last_auto_ac = auto_ac
 
             lux, kelvin = read_ambient(als_dev, cct_dev)
             if lux is not None:

@@ -120,13 +120,15 @@ static int tm2409_pp_probe(void *drvdata, unsigned long *choices)
 	return 0;
 }
 
+static bool low_power_req;
+
 static int tm2409_pp_get(struct device *dev, enum platform_profile_option *profile)
 {
 	u8 raw = 0;
 	int ret = perf_get_raw(&raw);
 
 	if (ret) {
-		*profile = PLATFORM_PROFILE_BALANCED;
+		*profile = low_power_req ? PLATFORM_PROFILE_LOW_POWER : PLATFORM_PROFILE_BALANCED;
 		return 0;
 	}
 
@@ -136,16 +138,21 @@ static int tm2409_pp_get(struct device *dev, enum platform_profile_option *profi
 		*profile = PLATFORM_PROFILE_LOW_POWER;
 		break;
 	case MODE_TURBO:
+		low_power_req = false;
 		*profile = PLATFORM_PROFILE_BALANCED_PERFORMANCE;
 		break;
 	case MODE_EXTREME:
+		low_power_req = false;
 		*profile = PLATFORM_PROFILE_PERFORMANCE;
 		break;
 	case MODE_BALANCED:
 	case MODE_SMART:
 	case MODE_SMART_BALANCED:
 	default:
-		*profile = PLATFORM_PROFILE_BALANCED;
+		/* TM2409 EC ignores OP_SET 0x01 (quiet) and stays in 0x02/0x09;
+		 * keep LOW_POWER active so power-profiles-daemon & intel_lpmd
+		 * can apply balance_power EPP + LPE island parking cleanly. */
+		*profile = low_power_req ? PLATFORM_PROFILE_LOW_POWER : PLATFORM_PROFILE_BALANCED;
 		break;
 	}
 	return 0;
@@ -158,15 +165,19 @@ static int tm2409_pp_set(struct device *dev, enum platform_profile_option profil
 
 	switch (profile) {
 	case PLATFORM_PROFILE_LOW_POWER:
+		low_power_req = true;
 		target = MODE_QUIET;
 		break;
 	case PLATFORM_PROFILE_BALANCED:
+		low_power_req = false;
 		target = MODE_BALANCED;
 		break;
 	case PLATFORM_PROFILE_BALANCED_PERFORMANCE:
+		low_power_req = false;
 		target = MODE_TURBO;
 		break;
 	case PLATFORM_PROFILE_PERFORMANCE:
+		low_power_req = false;
 		high_power_ac_get(&high_ac);
 		target = high_ac ? MODE_EXTREME : MODE_TURBO;
 		break;
@@ -206,7 +217,6 @@ static int micmute_set_blocking(struct led_classdev *cdev, enum led_brightness v
 static struct led_classdev micmute_led = {
 	.name = "redmi::micmute",
 	.max_brightness = 1,
-	.default_trigger = "audio-micmute",
 	.flags = LED_CORE_SUSPENDRESUME,
 	.brightness_get = micmute_get,
 	.brightness_set_blocking = micmute_set_blocking,
@@ -261,6 +271,7 @@ static ssize_t perf_mode_store(struct device *dev, struct device_attribute *attr
 		return -EINVAL;
 	}
 
+	low_power_req = (target == MODE_QUIET);
 	ret = perf_set_raw(target);
 	if (ret)
 		return ret;

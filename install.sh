@@ -61,8 +61,9 @@ if (( DO_KERNEL )); then
 
   sudo install -m 0644 "$ROOT/kernel/99-redmi-tm2409.rules" /etc/udev/rules.d/99-redmi-tm2409.rules
   sudo install -m 0644 "$ROOT/kernel/redmi-tm2409.conf" /etc/tmpfiles.d/redmi-tm2409.conf
+  sudo install -m 0644 "$ROOT/kernel/redmi-power-opt.conf" /etc/tmpfiles.d/redmi-power-opt.conf
   sudo udevadm control --reload-rules
-  sudo systemd-tmpfiles --create /etc/tmpfiles.d/redmi-tm2409.conf || true
+  sudo systemd-tmpfiles --create /etc/tmpfiles.d/redmi-tm2409.conf /etc/tmpfiles.d/redmi-power-opt.conf || true
   sudo systemctl restart power-profiles-daemon.service 2>/dev/null || true
   echo "    redmi_tm2409 installed."
 fi

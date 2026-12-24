@@ -397,9 +397,8 @@ def write_hypr_display(cfg):
     cm = "dcip3" if color == "dcip3" else "edid"
     auto_hdr = 1 if color == "hdr" else 0
     lua = f"""-- Managed by redmi-ctrl (REDMI Book Pro 16 2025 Tianma TL160MDMP03 10-bit 165Hz)
-hl.monitor("eDP-1,3072x1920@{hz},0x0,2,bitdepth,10,cm,{cm}")
-hl.misc({{ vrr = {vrr} }})
-hl.render({{ cm_auto_hdr = {auto_hdr} }})
+hl.monitor({{ output = "eDP-1", mode = "3072x1920@{hz}", position = "0x0", scale = 2, bitdepth = 10, cm = "{cm}" }})
+hl.config({{ misc = {{ vrr = {vrr} }}, render = {{ cm_auto_hdr = {auto_hdr} }} }})
 """
     os.makedirs(os.path.dirname(HYPR_DISP), exist_ok=True)
     with open(HYPR_DISP, "w") as f:
@@ -407,27 +406,32 @@ hl.render({{ cm_auto_hdr = {auto_hdr} }})
     return hz, cm, vrr, auto_hdr
 
 
+def _hypr_apply(lua_expr, kw_name, kw_val):
+    """Apply live Hyprland setting via Omarchy Lua `hyprctl eval`, falling back
+    to classic `hyprctl keyword` on non-Lua Hyprland builds."""
+    r = subprocess.run(["hyprctl", "eval", lua_expr], capture_output=True, text=True, timeout=2.0)
+    if r.returncode == 0 and "unknown request" not in (r.stdout or "").lower():
+        return
+    subprocess.run(["hyprctl", "keyword", kw_name, kw_val],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+
+
 def apply_display(cfg, what="all", prev_color=None):
     hz, cm, vrr, auto_hdr = write_hypr_display(cfg)
+    mon_lua = f'hl.monitor({{ output = "eDP-1", mode = "3072x1920@{hz}", position = "0x0", scale = 2, bitdepth = 10, cm = "{cm}" }})'
+    mon_kw = f"eDP-1,3072x1920@{hz},0x0,2,bitdepth,10,cm,{cm}"
     if what == "vrr":
-        subprocess.run(["hyprctl", "keyword", "misc:vrr", str(vrr)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _hypr_apply(f"hl.config({{ misc = {{ vrr = {vrr} }} }})", "misc:vrr", str(vrr))
         return
     if what == "color":
         prev_cm = "edid" if prev_color in ("edid", "hdr") else ("dcip3" if prev_color == "dcip3" else None)
-        subprocess.run(["hyprctl", "keyword", "render:cm_auto_hdr", str(auto_hdr)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _hypr_apply(f"hl.config({{ render = {{ cm_auto_hdr = {auto_hdr} }} }})", "render:cm_auto_hdr", str(auto_hdr))
         if cm != prev_cm:
-            subprocess.run(["hyprctl", "keyword", "monitor", f"eDP-1,3072x1920@{hz},0x0,2,bitdepth,10,cm,{cm}"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _hypr_apply(mon_lua, "monitor", mon_kw)
         return
-    subprocess.run(["hyprctl", "keyword", "monitor", f"eDP-1,3072x1920@{hz},0x0,2,bitdepth,10,cm,{cm}"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _hypr_apply(mon_lua, "monitor", mon_kw)
     if what == "all":
-        subprocess.run(["hyprctl", "keyword", "misc:vrr", str(vrr)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["hyprctl", "keyword", "render:cm_auto_hdr", str(auto_hdr)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _hypr_apply(f"hl.config({{ misc = {{ vrr = {vrr} }}, render = {{ cm_auto_hdr = {auto_hdr} }} }})", "misc:vrr", str(vrr))
 
 
 def wake_ambient():
@@ -594,7 +598,7 @@ def audio_io_status():
     return on_spk, sink, vol, spk_muted, mic_vol, mic_muted
 
 
-def cmd_status():
+def cmd_status(fast=False):
     cfg = load_cfg()
     perf = rd(os.path.join(SYS_DEV, "perf_mode"), "balanced")
     high_ac = rd(os.path.join(SYS_DEV, "high_power_ac"), "0") == "1"
@@ -620,12 +624,17 @@ def cmd_status():
     except Exception:
         pass
 
-    on_speakers, sink_name, vol_pct, spk_muted, mic_pct, mic_muted = audio_io_status()
-    mon = current_monitor_info()
+    if fast:
+        on_speakers, sink_name, vol_pct, spk_muted, mic_pct, mic_muted = True, "redmi_dolby_speaker", 50, False, 100, False
+        mon = {"hz": int(cfg.get("display_hz", 165)), "bit10": True, "vrr_active": True, "cm": "edid"}
+        ai_mic_active = bool(cfg.get("ai_mic", False))
+    else:
+        on_speakers, sink_name, vol_pct, spk_muted, mic_pct, mic_muted = audio_io_status()
+        mon = current_monitor_info()
+        ai_mic_active = (
+            subprocess.run(["systemctl", "--user", "is-active", "--quiet", "redmi-ai-mic.service"]).returncode == 0
+        )
     perf_ui = perf if perf in ("balanced", "turbo", "extreme") else "balanced"
-    ai_mic_active = (
-        subprocess.run(["systemctl", "--user", "is-active", "--quiet", "redmi-ai-mic.service"]).returncode == 0
-    )
 
     print(json.dumps({
         "perf": perf,
@@ -752,7 +761,7 @@ def cmd_charge_limit(pct_s):
 def main():
     args = sys.argv[1:]
     if not args or args[0] == "status":
-        cmd_status()
+        cmd_status(fast=("--fast" in args[1:]))
         return
     cmd = args[0]
     if cmd == "perf" and len(args) == 2:
