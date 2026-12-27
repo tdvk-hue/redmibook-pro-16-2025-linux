@@ -5,11 +5,14 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
 
-const SR: u32 = 48_000;
-const N: usize = 2048;
-const TAPS: usize = 1024;
+pub const SR: u32 = 48_000;
+/// Points of the Fourier transform.
+pub const N: usize = 16384;
+/// Long enough to follow the curve at 47 Hz.
+const TAPS: usize = 2048;
 
-const FREQS: [f64; 20] = [
+/// Band centres of the DAX3 file.
+pub const FREQS: [f64; 20] = [
     47.0, 141.0, 234.0, 328.0, 469.0, 656.0, 844.0, 1031.0, 1313.0, 1688.0,
     2250.0, 3000.0, 3750.0, 4688.0, 5813.0, 7125.0, 9000.0, 11250.0, 13875.0, 19688.0,
 ];
@@ -21,18 +24,28 @@ const VOICE_DB: [f64; 20] = [
     0.0, 0.0, 0.0, 0.0, 6.0, 1.0, 0.0, 0.0, 3.0, 3.0,
     2.0, 0.0, 0.0, 3.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0,
 ];
-const MOVIE_DELTA: [f64; 20] = [
-    0.5, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0,
-    1.0, 0.5, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0,
+/// Below the lowest band the speakers only move air: a steep cut that is 0.1 dB at 47 Hz.
+const SUBSONIC_HZ: f64 = 30.0;
+
+/// The speaker calibration (audio-optimizer-bands): name, band gains in dB.
+pub const CURVES: [(&str, [f64; 20]); 2] = [
+    ("main", MAIN_DB),
+    ("voice", VOICE_DB),
 ];
+pub const MAIN: usize = 0;
+pub const VOICE: usize = 1;
+
+pub fn file_name(curve: &str) -> String {
+    format!("cal-{curve}.wav")
+}
 
 #[derive(Copy, Clone)]
-struct C64(f64, f64);
+pub struct C64(pub f64, pub f64);
 
 impl C64 {
-    fn add(self, o: Self) -> Self { C64(self.0 + o.0, self.1 + o.1) }
+    pub fn add(self, o: Self) -> Self { C64(self.0 + o.0, self.1 + o.1) }
     fn sub(self, o: Self) -> Self { C64(self.0 - o.0, self.1 - o.1) }
-    fn mul(self, o: Self) -> Self { C64(self.0 * o.0 - self.1 * o.1, self.0 * o.1 + self.1 * o.0) }
+    pub fn mul(self, o: Self) -> Self { C64(self.0 * o.0 - self.1 * o.1, self.0 * o.1 + self.1 * o.0) }
     fn exp(self) -> Self {
         let r = self.0.exp();
         C64(r * self.1.cos(), r * self.1.sin())
@@ -80,63 +93,57 @@ fn fft_in_place(buf: &mut [C64], inverse: bool) {
     }
 }
 
-fn interp_db(freq: f64, gains: &[f64; 20], hpf_hz: f64) -> f64 {
+/// Gain in dB at a frequency, on a smooth curve through the points; level outside them.
+pub fn interp<const K: usize>(freqs: &[f64; K], gains: &[f64; K], f: f64) -> f64 {
+    let Some(i) = freqs.iter().position(|x| f < *x) else { return gains[K - 1] };
+    if i == 0 {
+        return gains[0];
+    }
+    let t = (f / freqs[i - 1]).ln() / (freqs[i] / freqs[i - 1]).ln();
+    let t = 0.5 * (1.0 - (PI * t).cos());
+    gains[i - 1] * (1.0 - t) + gains[i] * t
+}
+
+fn calibration_db(freq: f64, gains: &[f64; 20]) -> f64 {
     if freq <= 0.0 {
         return -60.0;
     }
-    let ratio = hpf_hz / freq;
-    let hpf_db = -10.0 * (1.0 + ratio.powi(4)).log10();
-    let lf = freq.ln();
-    let eq_db = if freq <= FREQS[0] {
-        gains[0]
-    } else if freq >= FREQS[19] {
-        gains[19] * ((SR as f64 / 2.0 - freq) / (SR as f64 / 2.0 - FREQS[19])).max(0.0)
-    } else {
-        let mut v = 0.0;
-        for i in 0..19 {
-            if FREQS[i] <= freq && freq <= FREQS[i + 1] {
-                let t = (lf - FREQS[i].ln()) / (FREQS[i + 1].ln() - FREQS[i].ln());
-                let t = 0.5 * (1.0 - (PI * t).cos());
-                v = gains[i] * (1.0 - t) + gains[i + 1] * t;
-                break;
-            }
-        }
-        v
-    };
-    eq_db + hpf_db
+    let cut = -10.0 * (1.0 + (SUBSONIC_HZ / freq).powi(8)).log10();
+    let (last, nyquist) = (FREQS[19], f64::from(SR) / 2.0);
+    let fade = if freq > last { ((nyquist - freq) / (nyquist - last)).max(0.0) } else { 1.0 };
+    (interp(&FREQS, gains, freq) * fade + cut).clamp(-60.0, 12.0)
 }
 
-fn make_minphase_ir(gains: &[f64; 20], hpf_hz: f64, headroom_db: f64) -> [f32; TAPS] {
-    let mut buf = [C64(0.0, 0.0); N];
-    let ln10_20 = 10.0f64.ln() / 20.0;
+/// The response with this gain in dB and the least delay, at every point up to N.
+pub fn minphase(db: impl Fn(f64) -> f64) -> Vec<C64> {
+    let mut buf = vec![C64(0.0, 0.0); N];
     for k in 0..=N / 2 {
-        let f = k as f64 * (SR as f64) / (N as f64);
-        let db = (interp_db(f, gains, hpf_hz) + headroom_db).clamp(-60.0, 12.0);
-        let val = db * ln10_20;
+        let val = db(k as f64 * f64::from(SR) / N as f64) * 10f64.ln() / 20.0;
         buf[k] = C64(val, 0.0);
-        if k > 0 && k < N / 2 {
-            buf[N - k] = C64(val, 0.0);
-        }
+        buf[(N - k) % N] = C64(val, 0.0);
     }
-
     fft_in_place(&mut buf, true);
-    let mut cep = [C64(0.0, 0.0); N];
+    let mut cep = vec![C64(0.0, 0.0); N];
     cep[0] = C64(buf[0].0, 0.0);
     for k in 1..N / 2 {
         cep[k] = C64(2.0 * buf[k].0, 0.0);
     }
     cep[N / 2] = C64(buf[N / 2].0, 0.0);
-
     fft_in_place(&mut cep, false);
     for x in cep.iter_mut() {
         *x = x.exp();
     }
-    fft_in_place(&mut cep, true);
+    cep
+}
 
-    let mut out = [0.0f32; TAPS];
-    let fade = 64usize;
+fn make_minphase_ir(gains: &[f64; 20]) -> Vec<f32> {
+    let mut ir = minphase(|f| calibration_db(f, gains));
+    fft_in_place(&mut ir, true);
+
+    let mut out = vec![0.0f32; TAPS];
+    let fade = 256usize;
     for i in 0..TAPS {
-        let mut s = cep[i].0;
+        let mut s = ir[i].0;
         if i >= TAPS - fade {
             let fi = (i - (TAPS - fade)) as f64;
             s *= 0.5 * (1.0 + (PI * fi / fade as f64).cos());
@@ -169,16 +176,12 @@ fn write_wav_atomic(path: &Path, samples: &[f32]) -> std::io::Result<()> {
     sys::wr_atomic(path, &buf)
 }
 
-/// Generate the 3 active 48 kHz minimum-phase FIR WAVs used by the unified PipeWire filter-chain.
+/// Write the calibration curves the filter graph loads (dolby.rs).
 pub fn generate_all(out_dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(out_dir)?;
-    let mut movie = [0.0f64; 20];
-    for i in 0..20 {
-        movie[i] = MAIN_DB[i] + MOVIE_DELTA[i];
+    for (name, gains) in &CURVES {
+        write_wav_atomic(&out_dir.join(file_name(name)), &make_minphase_ir(gains))?;
     }
-    write_wav_atomic(&out_dir.join("ir-music.wav"), &make_minphase_ir(&MAIN_DB, 55.0, -6.0))?;
-    write_wav_atomic(&out_dir.join("ir-movie.wav"), &make_minphase_ir(&movie, 55.0, -6.0))?;
-    write_wav_atomic(&out_dir.join("ir-voice.wav"), &make_minphase_ir(&VOICE_DB, 85.0, -6.0))?;
     Ok(())
 }
 
@@ -203,7 +206,7 @@ mod tests {
 
     #[test]
     fn minphase_ir_is_finite_causal_and_bounded() {
-        let ir = make_minphase_ir(&MAIN_DB, 55.0, -6.0);
+        let ir = make_minphase_ir(&MAIN_DB);
         assert_eq!(ir.len(), TAPS);
         assert!(ir.iter().all(|s| s.is_finite()));
         let head_e: f64 = ir[..64].iter().map(|&x| (x as f64).powi(2)).sum();
@@ -213,10 +216,27 @@ mod tests {
     }
 
     #[test]
+    fn filters_follow_the_file_at_every_band() {
+        for (name, gains) in &CURVES {
+            let ir = make_minphase_ir(gains);
+            for (f, want) in FREQS.iter().zip(gains) {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (n, x) in ir.iter().enumerate() {
+                    let a = 2.0 * PI * f * n as f64 / SR as f64;
+                    re += f64::from(*x) * a.cos();
+                    im -= f64::from(*x) * a.sin();
+                }
+                let got = 10.0 * (re * re + im * im).log10();
+                assert!((got - want).abs() < 0.35, "{name} {f} Hz: {got:.2} dB, file says {want:.2}");
+            }
+        }
+    }
+
+    #[test]
     fn wav_header_matches_ieee_float_48k() {
         let dir = std::env::temp_dir().join(format!("redmi-fir-test-{}", std::process::id()));
         generate_all(&dir).expect("generate wavs");
-        let bytes = fs::read(dir.join("ir-music.wav")).expect("read wav");
+        let bytes = fs::read(dir.join("cal-main.wav")).expect("read wav");
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 3);

@@ -129,6 +129,12 @@ impl JsonBuilder {
         escape_str(v, &mut self.buf);
         self
     }
+    pub fn opt_str(&mut self, k: &str, v: Option<&str>) -> &mut Self {
+        match v {
+            Some(s) => self.str(k, s),
+            None => self.opt_i64(k, None),
+        }
+    }
     pub fn bool(&mut self, k: &str, v: bool) -> &mut Self {
         self.key(k);
         self.buf.push_str(if v { "true" } else { "false" });
@@ -158,6 +164,13 @@ impl JsonBuilder {
             Some(n) => self.buf.push_str(&format_f64(n)),
             None => self.buf.push_str("null"),
         }
+        self
+    }
+    /// A list of values that are JSON already, like numbers and booleans.
+    pub fn list<T: ToString>(&mut self, k: &str, v: impl IntoIterator<Item = T>) -> &mut Self {
+        self.key(k);
+        let all: Vec<String> = v.into_iter().map(|x| x.to_string()).collect();
+        self.buf.push_str(&format!("[{}]", all.join(",")));
         self
     }
     pub fn finish(mut self) -> String {

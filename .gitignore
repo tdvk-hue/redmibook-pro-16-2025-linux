@@ -1,3 +1,4 @@
 /rust/target/
 *.tmp
 *.bak*
+__pycache__/

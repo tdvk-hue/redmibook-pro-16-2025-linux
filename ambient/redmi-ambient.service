@@ -4,6 +4,8 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
+# hyprsunset crashes on SIGTERM while it is busy; let the service end it itself.
+KillMode=mixed
 ExecStart=%h/.local/bin/redmi-ambient
 Restart=on-failure
 RestartSec=3

@@ -1,4 +1,10 @@
+pub mod autoprofile;
+pub mod callclean;
 pub mod config;
 pub mod fir;
 pub mod json;
 pub mod sys;
+pub mod display;
+pub mod dolby;
+pub mod tone;
+pub mod soundwatch;

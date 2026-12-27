@@ -5,12 +5,14 @@
  *
  * Replaces the mismatched bitland-mifs-wmi driver on TM2409 with the exact
  * command table used by Xiaomi's MiDeviceServiceEntry.dll:
- *   - CMD 0x08: Performance modes (quiet=0x01, balanced=0x02, turbo=0x03,
- *               extreme=0x04 [high-power AC], smart=0x05, auto 0x09/0x0A)
+ *   - CMD 0x08: Performance modes (quiet=0x02, turbo=0x03, extreme=0x04
+ *               [140 W+ charger], smart=0x09 [picks a level by itself],
+ *               saver=0x0A). NTDP in the DSDT selects the matching DPTF power
+ *               table. WMAA has no case for 0x01, so writing it does nothing.
  *               + Linux platform_profile integration (suspend-safe)
- *   - CMD 0x10 sub 0x03: High-wattage AC check (gates Extreme mode, fail-closed)
+ *   - CMD 0x10 sub 0x03: Charger check (gates Extreme mode, fail-closed).
+ *               WMAA returns 0 when EC.ADPW >= 140 W and 1 when it is lower.
  *   - CMD 0x0A sub 0x05: Hardware mic-mute LED (driven by redmi-keysd; no ALSA trigger)
- *   - CMD 0x0A sub 0x06: WildEngine panel overdrive (probed at init)
  *
  * Requires Linux >= 6.14 for class-based platform_profile_register().
  */
@@ -23,6 +25,7 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/platform_profile.h>
+#include <linux/power_supply.h>
 #include <linux/string.h>
 
 #define WMAA_PATH	"\\_SB.PC00.WMID.WMAA"
@@ -34,23 +37,19 @@
 #define CMD_PERF	0x08
 #define CMD_MISC	0x0A
 #define SUB_MICMUTE	0x05
-#define SUB_OVERDRIVE	0x06
 #define CMD_BATTERY	0x10
 #define SUB_HIGH_AC	0x03
 
-#define MODE_QUIET		0x01
-#define MODE_BALANCED		0x02
+#define MODE_QUIET		0x02
 #define MODE_TURBO		0x03
 #define MODE_EXTREME		0x04
-#define MODE_SMART		0x05
-#define MODE_SMART_QUIET	0x09
-#define MODE_SMART_BALANCED	0x0A
+#define MODE_SMART		0x09
+#define MODE_SAVER		0x0A
 
 static acpi_handle wmaa;
 static DEFINE_MUTEX(wmaa_lock);
 static struct platform_device *pdev;
 static struct device *pp_dev;
-static bool has_overdrive;
 static bool has_micmute;
 
 static int wmaa_eval(u8 op, u8 cmd, u8 arg1, u8 arg2, u8 *out_buf, size_t out_len)
@@ -106,8 +105,11 @@ static int high_power_ac_get(bool *supported)
 	u8 buf[BUF_LEN] = {};
 	int ret = wmaa_eval(OP_GET, CMD_BATTERY, SUB_HIGH_AC, 0x00, buf, sizeof(buf));
 
+	/* The reply must echo the sub-command, so an all-zero buffer never counts. */
+	if (!ret && buf[4] != SUB_HIGH_AC)
+		ret = -EIO;
 	if (!ret && supported)
-		*supported = (buf[6] == 1);
+		*supported = (buf[6] == 0);
 	return ret;
 }
 
@@ -117,14 +119,17 @@ static int tm2409_pp_probe(void *drvdata, unsigned long *choices)
 {
 	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
 	set_bit(PLATFORM_PROFILE_BALANCED, choices);
-	set_bit(PLATFORM_PROFILE_BALANCED_PERFORMANCE, choices);
 	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
 	return 0;
 }
 
 static DEFINE_MUTEX(perf_lock);
-static bool low_power_req;
 
+/*
+ * Every firmware mode maps to one of the three profiles power-profiles-daemon
+ * knows, and every profile written reads back as itself. Anything else makes
+ * the daemon believe the change was undone and silently stay where it was.
+ */
 static int tm2409_pp_get(struct device *dev, enum platform_profile_option *profile)
 {
 	u8 raw = 0;
@@ -132,69 +137,60 @@ static int tm2409_pp_get(struct device *dev, enum platform_profile_option *profi
 
 	mutex_lock(&perf_lock);
 	ret = perf_get_raw(&raw);
+	mutex_unlock(&perf_lock);
 	if (ret) {
-		*profile = low_power_req ? PLATFORM_PROFILE_LOW_POWER : PLATFORM_PROFILE_BALANCED;
-		mutex_unlock(&perf_lock);
+		*profile = PLATFORM_PROFILE_BALANCED;
 		return 0;
 	}
 
 	switch (raw) {
 	case MODE_QUIET:
-	case MODE_SMART_QUIET:
+	case MODE_SAVER:
 		*profile = PLATFORM_PROFILE_LOW_POWER;
 		break;
 	case MODE_TURBO:
-		low_power_req = false;
-		*profile = PLATFORM_PROFILE_BALANCED_PERFORMANCE;
-		break;
 	case MODE_EXTREME:
-		low_power_req = false;
 		*profile = PLATFORM_PROFILE_PERFORMANCE;
 		break;
-	case MODE_BALANCED:
-	case MODE_SMART:
-	case MODE_SMART_BALANCED:
 	default:
-		/* TM2409 EC ignores OP_SET 0x01 (quiet) and stays in 0x02/0x09;
-		 * keep LOW_POWER active so power-profiles-daemon & intel_lpmd
-		 * can apply balance_power EPP + LPE island parking cleanly. */
-		*profile = low_power_req ? PLATFORM_PROFILE_LOW_POWER : PLATFORM_PROFILE_BALANCED;
+		*profile = PLATFORM_PROFILE_BALANCED;
 		break;
 	}
-	mutex_unlock(&perf_lock);
 	return 0;
 }
 
 static int tm2409_pp_set(struct device *dev, enum platform_profile_option profile)
 {
 	bool high_ac = false;
-	u8 target;
-	int ret;
+	u8 target, raw = 0;
+	int ret = 0;
 
+	mutex_lock(&perf_lock);
 	switch (profile) {
 	case PLATFORM_PROFILE_LOW_POWER:
-		target = MODE_QUIET;
+		/* Quiet and Saver already are "low-power": keep the user's pick. */
+		if (!perf_get_raw(&raw) && (raw == MODE_QUIET || raw == MODE_SAVER))
+			goto out;
+		target = power_supply_is_system_supplied() > 0 ? MODE_QUIET : MODE_SAVER;
 		break;
 	case PLATFORM_PROFILE_BALANCED:
-		target = MODE_BALANCED;
-		break;
-	case PLATFORM_PROFILE_BALANCED_PERFORMANCE:
-		target = MODE_TURBO;
+		target = MODE_SMART;
 		break;
 	case PLATFORM_PROFILE_PERFORMANCE:
+		/* Turbo and Extreme already are "performance": keep the user's pick. */
+		if (!perf_get_raw(&raw) && (raw == MODE_TURBO || raw == MODE_EXTREME))
+			goto out;
 		if (high_power_ac_get(&high_ac) == 0 && high_ac)
 			target = MODE_EXTREME;
 		else
 			target = MODE_TURBO;
 		break;
 	default:
-		return -EOPNOTSUPP;
+		ret = -EOPNOTSUPP;
+		goto out;
 	}
-
-	mutex_lock(&perf_lock);
 	ret = perf_set_raw(target);
-	if (!ret)
-		low_power_req = (profile == PLATFORM_PROFILE_LOW_POWER);
+out:
 	mutex_unlock(&perf_lock);
 	return ret;
 }
@@ -239,12 +235,10 @@ static const char *mode_name(u8 raw)
 {
 	switch (raw) {
 	case MODE_QUIET:		return "quiet";
-	case MODE_BALANCED:		return "balanced";
 	case MODE_TURBO:		return "turbo";
 	case MODE_EXTREME:		return "extreme";
 	case MODE_SMART:		return "smart";
-	case MODE_SMART_QUIET:		return "smart-quiet";
-	case MODE_SMART_BALANCED:	return "smart-balanced";
+	case MODE_SAVER:		return "saver";
 	default:			return "unknown";
 	}
 }
@@ -268,8 +262,8 @@ static ssize_t perf_mode_store(struct device *dev, struct device_attribute *attr
 
 	if (sysfs_streq(buf, "quiet"))
 		target = MODE_QUIET;
-	else if (sysfs_streq(buf, "balanced"))
-		target = MODE_BALANCED;
+	else if (sysfs_streq(buf, "saver"))
+		target = MODE_SAVER;
 	else if (sysfs_streq(buf, "turbo"))
 		target = MODE_TURBO;
 	else if (sysfs_streq(buf, "smart"))
@@ -287,8 +281,6 @@ static ssize_t perf_mode_store(struct device *dev, struct device_attribute *attr
 
 	mutex_lock(&perf_lock);
 	ret = perf_set_raw(target);
-	if (!ret)
-		low_power_req = (target == MODE_QUIET);
 	mutex_unlock(&perf_lock);
 	if (ret)
 		return ret;
@@ -321,47 +313,15 @@ static ssize_t high_power_ac_show(struct device *dev, struct device_attribute *a
 }
 static DEVICE_ATTR_RO(high_power_ac);
 
-static ssize_t overdrive_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	u8 res[BUF_LEN] = {};
-	int ret = wmaa_eval(OP_GET, CMD_MISC, SUB_OVERDRIVE, 0x00, res, sizeof(res));
-
-	if (ret)
-		return ret;
-	return sysfs_emit(buf, "%u\n", res[6] ? 1 : 0);
-}
-
-static ssize_t overdrive_store(struct device *dev, struct device_attribute *attr,
-			       const char *buf, size_t count)
-{
-	bool on;
-	int ret = kstrtobool(buf, &on);
-
-	if (ret)
-		return ret;
-	ret = wmaa_eval(OP_SET, CMD_MISC, SUB_OVERDRIVE, on ? 0x01 : 0x00, NULL, 0);
-	return ret ? ret : count;
-}
-static DEVICE_ATTR_RW(overdrive);
-
-static umode_t tm2409_attr_visible(struct kobject *kobj, struct attribute *attr, int idx)
-{
-	if (attr == &dev_attr_overdrive.attr && !has_overdrive)
-		return 0;
-	return attr->mode;
-}
-
 static struct attribute *tm2409_attrs[] = {
 	&dev_attr_perf_mode.attr,
 	&dev_attr_perf_mode_raw.attr,
 	&dev_attr_high_power_ac.attr,
-	&dev_attr_overdrive.attr,
 	NULL,
 };
 
 static const struct attribute_group tm2409_attr_group = {
 	.attrs = tm2409_attrs,
-	.is_visible = tm2409_attr_visible,
 };
 
 static const struct dmi_system_id tm2409_dmi[] __initconst = {
@@ -393,7 +353,6 @@ static int __init redmi_tm2409_init(void)
 	}
 
 	/* Probe optional firmware features safely before exposing them */
-	has_overdrive = (wmaa_eval(OP_GET, CMD_MISC, SUB_OVERDRIVE, 0x00, probe_buf, sizeof(probe_buf)) == 0);
 	has_micmute = (wmaa_eval(OP_GET, CMD_MISC, SUB_MICMUTE, 0x00, probe_buf, sizeof(probe_buf)) == 0);
 
 	pdev = platform_device_register_simple("redmi_tm2409", PLATFORM_DEVID_NONE, NULL, 0);
@@ -426,7 +385,7 @@ static int __init redmi_tm2409_init(void)
 		}
 	}
 
-	pr_info("loaded (overdrive=%d micmute_led=%d)\n", has_overdrive, has_micmute);
+	pr_info("loaded (micmute_led=%d)\n", has_micmute);
 	return 0;
 
 err_pp:

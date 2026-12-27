@@ -5,8 +5,10 @@ Requires=pipewire.service
 
 [Service]
 ExecStart=/usr/bin/pipewire -c %h/.config/redmi-control/dolby-pipewire.conf
-Restart=on-failure
+ExecStartPost=-%h/.local/bin/redmi-ctrl tuning-started
+ExecStopPost=-%h/.local/bin/redmi-ctrl tuning-stopped
+Restart=always
 RestartSec=2
 
 [Install]
-WantedBy=default.target
+WantedBy=default.target pipewire.service

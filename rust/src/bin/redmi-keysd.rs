@@ -22,7 +22,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const FIFO_PATH: &str = "/run/redmi-keys.fifo";
 const LED_DIR: &str = "/sys/class/leds/redmi::micmute";
@@ -399,6 +399,117 @@ fn watch_pipewire_mic(state: Arc<Mutex<SharedState>>, initial_fifo_uid: u32) {
     }
 }
 
+const MSR_PL1: &str = "/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw";
+const FW_PL1: &str = "/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw";
+/// The processor's stock sustained limit, and the most any firmware mode asks for.
+const STOCK_UW: i64 = 28_000_000;
+const MAX_UW: i64 = 90_000_000;
+
+/// The sustained processor limit for the current mode.
+///
+/// The firmware sets its own limit per mode (at most 45/75/75/95 W for quiet,
+/// smart, turbo and extreme) and lowers it as the laptop warms up, but a second limit in the processor stays at 28 W and the
+/// lowest one wins. Follow the firmware, except where battery life comes first.
+fn cpu_limit_uw(mode: &str, on_ac: bool, firmware_uw: Option<i64>) -> i64 {
+    let raise = match mode {
+        "turbo" | "extreme" => true,
+        "quiet" | "smart" => on_ac,
+        _ => false,
+    };
+    match firmware_uw {
+        Some(uw) if raise => uw.clamp(STOCK_UW, MAX_UW),
+        _ => STOCK_UW,
+    }
+}
+
+/// Fn+K: step through the modes this charger allows, like Xiaomi's own software.
+fn mode_after(cur: &str, on_ac: bool, strong_charger: bool) -> &'static str {
+    let ring: &[&'static str] = match (on_ac, strong_charger) {
+        (false, _) => &["saver", "smart", "turbo"],
+        (true, false) => &["quiet", "smart", "turbo"],
+        (true, true) => &["quiet", "smart", "turbo", "extreme"],
+    };
+    let at = ring.iter().position(|m| *m == cur).map_or(0, |i| i + 1);
+    ring[at % ring.len()]
+}
+
+/// redmi-ambient notices the change, shows it and moves the system profile along.
+fn next_mode() {
+    let node = |f: &str| sys::rd_trim(format!("{}/{f}", sys::SYS_DEV)).unwrap_or_default();
+    let on_ac = sys::rd_trim(sys::AC_ONLINE).as_deref() == Some("1");
+    let next = mode_after(&node("perf_mode"), on_ac, node("high_power_ac") == "1");
+    let _ = sys::wr_atomic_str(sys::FN_K_PICK, next);
+    if let Err(e) = sys::wr_line(format!("{}/perf_mode", sys::SYS_DEV), next) {
+        eprintln!("redmi-keysd: cannot switch to {next}: {e}");
+    }
+}
+
+const COOLING_HOLD: Duration = Duration::from_secs(30);
+/// The processor stores limits in steps of an eighth of a watt.
+const ROUNDING_UW: i64 = 500_000;
+/// Still this hot after the hold: keep the lower limit.
+const HOT_C: i64 = 90;
+
+fn lowered_by_others(cur: i64, written: Option<i64>) -> bool {
+    cur < STOCK_UW || written.is_some_and(|w| cur + ROUNDING_UW < w)
+}
+
+/// Back to the stock limit; also run by systemd however the service ended.
+fn reset_limit() {
+    if sys::rd_i64(MSR_PL1).is_some_and(|cur| cur > STOCK_UW) {
+        let _ = sys::wr_line(MSR_PL1, &STOCK_UW.to_string());
+    }
+}
+
+fn follow_power_limit() {
+    let mut written: Option<i64> = None;
+    let mut failed = false;
+    let mut hold: Option<Instant> = None;
+    let (mut wall, mut awake) = (SystemTime::now(), Instant::now());
+    while !STOP.load(Ordering::SeqCst) {
+        if let Some(cur) = sys::rd_i64(MSR_PL1) {
+            // The wall clock ran ahead: back from sleep, which resets the limit.
+            let slept = wall.elapsed().unwrap_or_default() > awake.elapsed() + Duration::from_secs(3);
+            (wall, awake) = (SystemTime::now(), Instant::now());
+            if slept {
+                written = None;
+            }
+            // Lowered by someone else: heat protection. Leave it for a while.
+            if lowered_by_others(cur, written) {
+                hold.get_or_insert_with(|| Instant::now() + COOLING_HOLD);
+            } else {
+                hold = None;
+            }
+            let cooling = hold.is_some_and(|until| {
+                Instant::now() < until || sys::hwmon_temps().cpu.is_some_and(|c| c >= HOT_C)
+            });
+            let mode = sys::rd_trim(format!("{}/perf_mode", sys::SYS_DEV)).unwrap_or_default();
+            let on_ac = sys::rd_trim(sys::AC_ONLINE).as_deref() == Some("1");
+            let want = cpu_limit_uw(&mode, on_ac, sys::rd_i64(FW_PL1));
+            if (cur - want).abs() > ROUNDING_UW && (!cooling || want < cur) {
+                match sys::wr_line(MSR_PL1, &want.to_string()) {
+                    Ok(()) => {
+                        written = Some(want);
+                        failed = false;
+                    }
+                    Err(e) if !failed => {
+                        eprintln!("redmi-keysd: cannot set the processor limit: {e}");
+                        failed = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        for _ in 0..10 {
+            if STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    reset_limit();
+}
+
 fn reap_child(ch: &mut Child) {
     if STOP.load(Ordering::SeqCst) {
         let _ = ch.kill();
@@ -461,6 +572,9 @@ fn open_kmsg() -> c_int {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--reset-limit") {
+        return reset_limit();
+    }
     install_stop_handlers();
     let _ = enable_redmi_wmi_dyndbg();
     detach_alsa_led_trigger();
@@ -533,6 +647,7 @@ fn main() {
     }));
     let watch_state = Arc::clone(&state);
     let watcher = thread::spawn(move || watch_pipewire_mic(watch_state, fifo_uid));
+    let limiter = thread::spawn(follow_power_limit);
 
     let mut buf = [0u8; 8192];
     let mut fbuf = [0u8; 64];
@@ -575,6 +690,7 @@ fn main() {
                 if let Some(code) = extract_wmi_payload(&buf[..n as usize]) {
                     match code {
                         "75009" => tap(ui, KEY_PROG1, false),
+                        "75777" | "10241" => next_mode(),
                         "257" => tap(ui, KEY_SYSRQ, false),
                         "8449" => sync_from_hw_key(Arc::clone(&state), true),
                         "73985" => sync_from_hw_key(Arc::clone(&state), false),
@@ -596,6 +712,7 @@ fn main() {
 
     // Graceful teardown: reap watcher, destroy uinput device, close FDs, unlink FIFO.
     let _ = watcher.join();
+    let _ = limiter.join();
     unsafe {
         if kmsg >= 0 { close(kmsg); }
         if fifo >= 0 { close(fifo); }
@@ -608,6 +725,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_limit_follows_firmware_within_bounds() {
+        let w = |n: i64| n * 1_000_000;
+        assert_eq!(cpu_limit_uw("turbo", true, Some(w(55))), w(55));
+        assert_eq!(cpu_limit_uw("extreme", true, Some(w(80))), w(80));
+        assert_eq!(cpu_limit_uw("extreme", true, Some(w(400))), MAX_UW);
+        assert_eq!(cpu_limit_uw("smart", true, Some(w(45))), w(45));
+        assert_eq!(cpu_limit_uw("quiet", true, Some(w(20))), STOCK_UW);
+        assert_eq!(cpu_limit_uw("smart", false, Some(w(45))), STOCK_UW);
+        assert_eq!(cpu_limit_uw("saver", true, Some(w(45))), STOCK_UW);
+        assert_eq!(cpu_limit_uw("turbo", true, None), STOCK_UW);
+        assert!(lowered_by_others(w(20), None));
+        assert!(lowered_by_others(w(40), Some(w(55))));
+        assert!(lowered_by_others(STOCK_UW, Some(w(55))));
+        assert!(!lowered_by_others(STOCK_UW, None));
+        assert!(!lowered_by_others(w(55), Some(w(55))));
+    }
+
+    #[test]
+    fn fn_k_steps_through_allowed_modes() {
+        assert_eq!(mode_after("extreme", true, true), "quiet");
+        assert_eq!(mode_after("turbo", true, true), "extreme");
+        assert_eq!(mode_after("turbo", true, false), "quiet");
+        assert_eq!(mode_after("quiet", false, false), "saver");
+        assert_eq!(mode_after("saver", false, false), "smart");
+    }
 
     #[test]
     fn parses_kmsg_wmi_payloads() {

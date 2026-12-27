@@ -4,6 +4,7 @@ After=systemd-udevd.service systemd-modules-load.service
 
 [Service]
 ExecStart=/usr/local/libexec/redmi-keysd
+ExecStopPost=/usr/local/libexec/redmi-keysd --reset-limit
 Restart=on-failure
 RestartSec=2
 

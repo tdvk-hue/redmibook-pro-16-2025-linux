@@ -147,13 +147,23 @@ if (( DO_AUDIO )); then
   "$HOME/.local/bin/redmi-ctrl" gen-ir
   install -m 0644 "$ROOT/audio/redmi-dolby.service" "$HOME/.config/systemd/user/redmi-dolby.service"
   RNNOISE_SO="$(find_rnnoise_so)"
-  sed "s|/usr/lib/ladspa/librnnoise_ladspa.so|$RNNOISE_SO|g" "$ROOT/audio/ai-mic-pipewire.conf" > "$HOME/.config/redmi-control/ai-mic-pipewire.conf"
+  # Keep the microphone chosen for noise removal.
+  AI="$HOME/.config/redmi-control/ai-mic-pipewire.conf"
+  MIC=$(sed -n 's/^ *target\.object *= *"\([A-Za-z0-9._:+-]*\)".*/\1/p' "$AI" 2>/dev/null | head -1 || true)
+  sed -e "s|/usr/lib/ladspa/librnnoise_ladspa.so|$RNNOISE_SO|g" -e "${MIC:+s|\(target\.object *= *\)\"[^\"]*\"|\1\"$MIC\"|}" "$ROOT/audio/ai-mic-pipewire.conf" > "$AI.new"
+  mv "$AI.new" "$AI"
   install -m 0644 "$ROOT/audio/redmi-ai-mic.service" "$HOME/.config/systemd/user/redmi-ai-mic.service"
+  WPD="${XDG_DATA_HOME:-$HOME/.local/share}/wireplumber/scripts"; WPC="${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d"
+  install -d "$WPD" "$WPC"
+  install -m 0644 "$ROOT/audio/wireplumber/redmi-dolby.lua" "$WPD/"
+  install -m 0644 "$ROOT/audio/wireplumber/60-redmi-dolby.conf" "$WPC/"
+  install -Dm 0755 "$ROOT/audio/bin/omarchy-audio-tuning" "${XDG_DATA_HOME:-$HOME/.local/share}/redmi-control/bin/omarchy-audio-tuning"
   systemctl --user daemon-reload
+  systemctl --user restart wireplumber.service
   systemctl --user enable redmi-dolby.service
-  "$HOME/.local/bin/redmi-ctrl" audio dynamic --restart
+  "$HOME/.local/bin/redmi-ctrl" audio-apply || echo "    NOTE: the speaker tuning did not start; see: systemctl --user status redmi-dolby"
   systemctl --user try-restart redmi-ai-mic.service 2>/dev/null || true
-  echo "    PipeWire speaker tuning enabled (mode: dynamic) + AI mic service ready."
+  echo "    PipeWire speaker tuning enabled + AI mic service ready."
 fi
 
 if (( DO_AMBIENT )); then
@@ -173,11 +183,28 @@ if (( DO_OMARCHY )); then
   install_cli
   PLUG="$HOME/.config/omarchy/plugins/tad.redmi"
   install -d "$PLUG/i18n"
-  install -m 0644 "$ROOT/omarchy/tad.redmi/manifest.json" "$ROOT/omarchy/tad.redmi/BarWidget.qml" "$PLUG/"
+  install -m 0644 "$ROOT/omarchy/tad.redmi/manifest.json" "$ROOT/omarchy/tad.redmi/"*.qml "$PLUG/"
   install -m 0644 "$ROOT/omarchy/tad.redmi/i18n/"*.json "$PLUG/i18n/"
+  HYPR="$HOME/.config/hypr/hyprland.lua"
+  if [[ -f "$HYPR" ]]; then
+    "$HOME/.local/bin/redmi-ctrl" display-apply || true
+    if [[ -f "${HYPR%/*}/redmi-display.lua" ]] && ! grep -q 'require("hypr.redmi-display")' "$HYPR"; then
+      printf '\nrequire("hypr.redmi-display")\n' >> "$HYPR"
+    fi
+  fi
   if command -v omarchy >/dev/null 2>&1; then
     omarchy bar put tad.redmi --section right 2>/dev/null || true
     omarchy restart shell 2>/dev/null || true
+  fi
+  BIND="$HOME/.config/hypr/bindings.lua"
+  if [[ -f "$BIND" ]] && ! grep -q 'redmi-control/bin:.*omarchy-audio-output-switch' "$BIND"; then
+    cat >> "$BIND" <<'LUA'
+
+-- Shift+Mute: go to the next sound output. The laptop's own speakers and their
+-- Dolby sound count as one (see redmibook-pro-16-2025-linux, audio/bin).
+hl.unbind("SHIFT + XF86AudioMute")
+o.bind("SHIFT + XF86AudioMute", "Switch audio output", "PATH=$HOME/.local/share/redmi-control/bin:$PATH omarchy-audio-output-switch", { locked = true })
+LUA
   fi
   echo "    Omarchy plugin installed to $PLUG."
 fi

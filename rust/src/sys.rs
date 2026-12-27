@@ -156,6 +156,22 @@ pub fn rd_f64(path: impl AsRef<Path>) -> Option<f64> {
     n.is_finite().then_some(n)
 }
 
+/// Omarchy's note that the battery is charged to 100 % this once.
+pub fn top_up_note() -> PathBuf {
+    home_dir().join(".local/state/omarchy/battery/top-up-once")
+}
+
+/// Stop charging at this many per cent; 100 = no limit.
+pub fn set_charge_limit(pct: i64) -> std::io::Result<()> {
+    if rd_i64(BAT_LIMIT) == Some(pct) {
+        return Ok(());
+    }
+    if pct < 100 && Path::new(MOD_LEVEL).exists() {
+        wr_line(MOD_LEVEL, &pct.to_string())?;
+    }
+    wr_line(BAT_LIMIT, &pct.to_string())
+}
+
 /// Write a single-line value to sysfs/procfs in ONE `write(2)` syscall.
 /// Using `writeln!` on unbuffered `File` issues two writes (`val` then `\n`),
 /// causing Linux sysfs `.store("\n")` to fail with `-EINVAL`.
@@ -248,11 +264,13 @@ pub fn unix_ipc_once(sock_path: &Path, msg: &str) -> Option<String> {
 pub fn hypr_apply(lua_expr: &str, kw_name: &str, kw_val: &str) -> bool {
     if let Some(sock) = hypr_socket_path(".socket.sock") {
         if let Some(resp) = unix_ipc(&sock, &format!("eval {lua_expr}")) {
-            if !resp.to_ascii_lowercase().contains("unknown request") {
+            if resp.trim() == "ok" {
                 return true;
             }
         }
-        if unix_ipc(&sock, &format!("keyword {kw_name} {kw_val}")).is_some() {
+        if unix_ipc(&sock, &format!("keyword {kw_name} {kw_val}"))
+            .is_some_and(|r| r.trim() == "ok")
+        {
             return true;
         }
     }
@@ -261,11 +279,7 @@ pub fn hypr_apply(lua_expr: &str, kw_name: &str, kw_val: &str) -> bool {
         .stderr(Stdio::null())
         .output()
     {
-        if out.status.success()
-            && !String::from_utf8_lossy(&out.stdout)
-                .to_ascii_lowercase()
-                .contains("unknown request")
-        {
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
             return true;
         }
     }
@@ -283,6 +297,8 @@ pub struct MonitorInfo {
     pub bit10: bool,
     pub vrr_active: bool,
     pub cm: String,
+    /// Scale, position and rotation now; `None` when the built-in screen is off.
+    pub place: Option<(f64, i64, i64, i64)>,
 }
 
 pub fn current_monitor_info(fallback_hz: i64) -> MonitorInfo {
@@ -291,6 +307,7 @@ pub fn current_monitor_info(fallback_hz: i64) -> MonitorInfo {
         bit10: false,
         vrr_active: false,
         cm: "srgb".into(),
+        place: None,
     };
     let raw = hypr_socket_path(".socket.sock")
         .and_then(|s| unix_ipc(&s, "j/monitors"))
@@ -329,6 +346,10 @@ pub fn current_monitor_info(fallback_hz: i64) -> MonitorInfo {
                 bit10,
                 vrr_active,
                 cm,
+                place: m.get("scale").and_then(|v| v.as_f64()).map(|s| {
+                    let at = |k| m.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+                    (s, at("x"), at("y"), at("transform"))
+                }),
             };
         }
     }
@@ -473,8 +494,12 @@ pub fn battery_details() -> BatDetails {
     }
 }
 
+/// The sustained limit that counts: the lower of the processor's and the firmware's.
 pub fn cpu_pl1_w() -> Option<i64> {
-    rd_i64("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw")
+    ["intel-rapl:0", "intel-rapl-mmio:0"]
+        .iter()
+        .filter_map(|z| rd_i64(format!("/sys/class/powercap/{z}/constraint_0_power_limit_uw")))
+        .min()
         .map(|uw| (uw as f64 / 1e6).round() as i64)
 }
 
@@ -516,22 +541,86 @@ pub fn brightness_info() -> (i64, i64) {
     }
 }
 
+/// The power-profiles-daemon profile that belongs to a firmware mode.
+pub fn ppd_for_mode(mode: &str) -> &'static str {
+    match mode {
+        "quiet" | "saver" => "power-saver",
+        "turbo" | "extreme" => "performance",
+        _ => "balanced",
+    }
+}
+
+pub fn set_ppd(profile: &str) -> bool {
+    Command::new("powerprofilesctl")
+        .args(["set", profile])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// The mode last chosen through this software, to tell Fn+K presses apart.
+pub fn perf_pick_path() -> PathBuf {
+    runtime_dir().join("redmi-perf.pick")
+}
+
+/// Switch the firmware mode and the matching system power profile together.
+/// The mode goes first: the driver keeps Turbo/Extreme when the profile follows.
+pub fn set_perf(mode: &str) -> std::io::Result<()> {
+    let before = rd_trim(perf_pick_path()).unwrap_or_default();
+    let _ = wr_atomic_str(perf_pick_path(), mode);
+    let res = apply_perf(mode);
+    if res.is_err() {
+        let _ = wr_atomic_str(perf_pick_path(), &before);
+    }
+    res
+}
+
+/// Written by redmi-keysd (root) when Fn+K picks a mode.
+pub const FN_K_PICK: &str = "/run/redmi-keysd.pick";
+
+/// The tuning stopped while the speakers were away; their volume is still to be set.
+pub fn speaker_volume_pending_path() -> PathBuf {
+    runtime_dir().join("redmi-speaker-volume.pending")
+}
+
+/// Request from redmi-ctrl to redmi-ambient for a neutral screen.
+pub fn neutral_request_path() -> PathBuf {
+    runtime_dir().join("redmi-ambient.neutral")
+}
+
+/// Like `set_perf`, without recording the mode as a choice.
+pub fn apply_perf(mode: &str) -> std::io::Result<()> {
+    let node = format!("{SYS_DEV}/perf_mode");
+    wr_line(&node, mode)?;
+    set_ppd(ppd_for_mode(mode));
+    if rd_trim(&node).as_deref() != Some(mode) {
+        wr_line(&node, mode)?;
+    }
+    Ok(())
+}
+
 /// Safely wake `redmi-ambient` via `SIGUSR1` after validating PID bounds and `/proc/<pid>/comm`.
-pub fn wake_ambient() {
+/// Returns whether the service is running to act on the change.
+pub fn wake_ambient() -> bool {
     let pid_path = runtime_dir().join("redmi-ambient.pid");
     if let Some(pid) = rd_i64(&pid_path) {
         if pid > 1 && pid <= i32::MAX as i64 {
             let comm = rd_trim(format!("/proc/{pid}/comm")).unwrap_or_default();
             if comm == "redmi-ambient" {
                 if unsafe { kill(pid as c_int, 10 /* SIGUSR1 */) } == 0 {
-                    return;
+                    return true;
                 }
             }
         }
     }
-    let _ = Command::new("systemctl")
-        .args(["--user", "kill", "-s", "SIGUSR1", "redmi-ambient.service"])
+    // Not running: start it, it reads the settings by itself.
+    Command::new("systemctl")
+        .args(["--user", "start", "redmi-ambient.service"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
